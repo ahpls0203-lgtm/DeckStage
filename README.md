@@ -4,6 +4,10 @@
 
 Windows x64 候选版。安装包和便携包均未签名。建议先用练习稿彩排。
 
+[Code signing policy](docs/CODE_SIGNING.md) · [隐私政策 / Privacy policy](docs/PRIVACY.md) · [Windows 自动构建](https://github.com/ahpls0203-lgtm/DeckStage/actions/workflows/windows.yml)
+
+DeckStage is an offline presentation studio and player for Windows. Combine slides from multiple PPTX files, open supporting slides from hotspots and return to the main presentation without losing your place.
+
 ![工作台导入合成演示稿](docs/Studio.png)
 
 [查看网页放映截图](https://github.com/ahpls0203-lgtm/DeckStage/releases/download/v1.7.0-rc.3/Show.png)
