@@ -1,5 +1,13 @@
 # DeckStage
 
+[Windows x64 安装版](https://github.com/ahpls0203-lgtm/DeckStage/releases/download/v1.7.0-rc.3/DeckStage-1.7.0-rc.3-win-x64-Setup.exe) · [Windows x64 便携版](https://github.com/ahpls0203-lgtm/DeckStage/releases/download/v1.7.0-rc.3/DeckStage-1.7.0-rc.3-win.zip) · [图文安装与使用教程](docs/Install.zh-CN.md) · [更新说明](https://github.com/ahpls0203-lgtm/DeckStage/releases/tag/v1.7.0-rc.3) · [SHA-256](https://github.com/ahpls0203-lgtm/DeckStage/releases/download/v1.7.0-rc.3/SHA256SUMS.txt)
+
+Windows x64 候选版。安装包和便携包均未签名。建议先用练习稿彩排。
+
+![工作台导入合成演示稿](docs/Studio.png)
+
+[查看网页放映截图](https://github.com/ahpls0203-lgtm/DeckStage/releases/download/v1.7.0-rc.3/Show.png)
+
 **PPTX 多层演示工作台与离线播放器 · 1.7.0-rc.3**
 
 把多份 PowerPoint 文稿中的页面放进同一场演示。主线按顺序播放，需要补充材料时点击热点展开子页，讲完关闭弹窗，继续原来的页面。演讲者和观众可以使用不同窗口。
