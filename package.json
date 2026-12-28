@@ -9,8 +9,8 @@
   },
   "scripts": {
     "dev": "pnpm --filter @deckstage/desktop dev",
-    "build": "pnpm -r --filter './packages/*' build && pnpm --filter @deckstage/desktop build",
-    "typecheck": "pnpm -r --filter '@deckstage/desktop^...' build && pnpm -r typecheck",
+    "build": "pnpm -r --filter \"./packages/*\" build && pnpm --filter @deckstage/desktop build",
+    "typecheck": "pnpm -r --filter \"@deckstage/desktop^...\" build && pnpm -r typecheck",
     "test": "pnpm --filter @deckstage/desktop build:player && vitest run",
     "test:contracts": "vitest run tests/shared-playback-contract.test.ts",
     "test:web": "node scripts/offline/web.test.mjs",
