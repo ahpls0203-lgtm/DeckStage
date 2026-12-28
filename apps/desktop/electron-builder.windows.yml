@@ -1,0 +1,4 @@
+# Windows 原生打包时由 electron-builder 写入产品名称和版本资源。
+extends: ./electron-builder.yml
+win:
+  signAndEditExecutable: true

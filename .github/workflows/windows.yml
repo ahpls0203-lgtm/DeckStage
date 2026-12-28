@@ -29,7 +29,7 @@ jobs:
       - run: pnpm test
       - name: 生成安装包和便携包
         working-directory: apps/desktop
-        run: pnpm exec electron-builder --win nsis zip --x64 --config electron-builder.yml --publish never -c.win.signAndEditExecutable=true
+        run: pnpm exec electron-builder --win nsis zip --x64 --config electron-builder.windows.yml --publish never
       - name: 核对产品名称、Windows 版本号和签名状态，生成校验值
         working-directory: apps/desktop/release
         shell: pwsh
