@@ -6,6 +6,8 @@ DeckStage 将不同 PPTX 的页面放入一条放映主线。需要补充材料�
 
 ## 下载与验证
 
+[Code signing policy](CODE_SIGNING.md) · [隐私政策 / Privacy policy](PRIVACY.md)
+
 请从 https://github.com/ahpls0203-lgtm/DeckStage/releases/tag/v1.7.0-rc.3 下载。当前是候选版。建议使用 Windows 11 x64。两个包内容相同，选一个即可。
 
 - 日常使用选 DeckStage-1.7.0-rc.3-win-x64-Setup.exe，可选择安装目录并建立快捷方式。
