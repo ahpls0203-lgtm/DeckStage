@@ -1,0 +1,32 @@
+{
+  "name": "deckstage-monorepo",
+  "version": "1.0.0",
+  "private": true,
+  "description": "DeckStage — Spatial Layered PPT Presentation Studio & Offline Player",
+  "packageManager": "pnpm@9.15.4",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "dev": "pnpm --filter @deckstage/desktop dev",
+    "build": "pnpm -r --filter './packages/*' build && pnpm --filter @deckstage/desktop build",
+    "typecheck": "pnpm -r --filter '@deckstage/desktop^...' build && pnpm -r typecheck",
+    "test": "pnpm --filter @deckstage/desktop build:player && vitest run",
+    "test:contracts": "vitest run tests/shared-playback-contract.test.ts",
+    "test:web": "node scripts/offline/web.test.mjs",
+    "icons": "node apps/desktop/scripts/make-icons.mjs",
+    "test:presenter": "node scripts/offline/presenter.test.mjs",
+    "test:e2e": "node scripts/e2e/run-packaged-e2e.mjs",
+    "test:stress": "node scripts/e2e/run-stress-baseline.mjs",
+    "test:stress:real": "node scripts/e2e/run-real-stress.mjs",
+    "test:all": "pnpm build && pnpm typecheck && pnpm test && pnpm test:stress",
+    "package:win": "pnpm build && pnpm --filter @deckstage/desktop package:win",
+    "package:mac": "pnpm build && pnpm --filter @deckstage/desktop package:mac"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "playwright-core": "^1.66.0",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}

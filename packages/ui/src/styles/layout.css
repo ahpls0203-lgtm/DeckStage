@@ -1,0 +1,516 @@
+/* Layer 4: Studio Workbench Layout (1440x900 baseline, 960x640 safe min) */
+
+.ds-studio-shell {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  width: 100vw;
+  height: 100vh;
+  background: var(--bg-canvas);
+  overflow: hidden;
+}
+
+.ds-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 52px;
+  padding: 6px 14px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-hairline);
+  overflow: hidden;
+}
+
+.ds-topbar-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-shrink: 0;
+}
+
+.ds-topbar-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  font-size: 14px;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.ds-workspace-body {
+  display: grid;
+  grid-template-columns: 252px minmax(0, 1fr) 324px;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.ds-workspace-body[data-left-collapsed="true"] {
+  grid-template-columns: 56px minmax(0, 1fr) 324px;
+}
+
+.ds-workspace-body[data-right-collapsed="true"] {
+  grid-template-columns: 252px minmax(0, 1fr) 0px;
+}
+
+.ds-left-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.ds-left-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overflow-anchor: auto;
+  scrollbar-gutter: stable;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ds-ppt-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 10px 6px;
+  border-bottom: 1px solid var(--border-hairline);
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  flex-shrink: 0;
+}
+
+.ds-ppt-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.ds-ppt-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  max-width: 132px;
+  transition: background var(--dur-micro) var(--ease-apple),
+    color var(--dur-micro) var(--ease-apple),
+    border-color var(--dur-micro) var(--ease-apple);
+}
+
+.ds-ppt-tab:hover {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+}
+
+.ds-ppt-tab[data-active="true"] {
+  background: var(--accent-primary-soft);
+  border-color: var(--accent-primary);
+  color: var(--accent-primary);
+  font-weight: 600;
+}
+
+.ds-center-column {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg-stage-well);
+  position: relative;
+}
+
+.ds-stage-viewport {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  position: relative;
+  overflow: hidden;
+}
+
+.ds-bottom-timeline {
+  position: absolute;
+  left: 16px;
+  right: 16px;
+  bottom: 14px;
+  z-index: 95;
+  border: 1px solid var(--border-hairline);
+  border-radius: 12px;
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-lg);
+  max-height: min(215px, 36vh);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.ds-right-inspector {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-left: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
+}
+
+.ds-inspector-section {
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.ds-inspector-title {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-tertiary);
+}
+
+.ds-field-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  min-width: 0;
+}
+
+.ds-topbar-show-narrow {
+  display: none !important;
+}
+
+.ds-left-card-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 4px;
+  margin-bottom: 5px;
+  min-width: 0;
+  flex-wrap: nowrap;
+}
+
+.ds-left-card-meta {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.ds-home-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  line-height: 1.2;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: var(--accent-primary-soft);
+  color: var(--accent-primary);
+  white-space: nowrap;
+  flex-shrink: 0;
+  word-break: keep-all;
+}
+
+.ds-left-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+/* Left-rail drag-and-drop & mid-gap dashed insertion line */
+.ds-left-card-drop-before {
+  box-shadow: 0 -2.5px 0 0 var(--accent-primary) !important;
+}
+
+.ds-left-card-drop-after {
+  box-shadow: 0 2.5px 0 0 var(--accent-primary) !important;
+}
+
+.ds-left-card-imported {
+  box-shadow: inset 3px 0 0 var(--series-2);
+}
+
+.ds-left-gap-zone {
+  position: relative;
+  height: 10px;
+  margin: -2px 0;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  transition: height 140ms var(--ease-apple);
+}
+
+.ds-left-gap-zone:hover,
+.ds-left-gap-zone.is-active,
+.ds-left-gap-zone[data-active='true'] {
+  height: 24px;
+}
+
+.ds-left-gap-line {
+  width: 100%;
+  border-top: 1.5px dashed transparent;
+  transition: border-color 140ms var(--ease-apple);
+}
+
+.ds-left-gap-zone:hover .ds-left-gap-line,
+.ds-left-gap-zone.is-active .ds-left-gap-line,
+.ds-left-gap-zone[data-active='true'] .ds-left-gap-line {
+  border-top-color: var(--accent-primary);
+}
+
+.ds-left-gap-add {
+  position: absolute;
+  right: 2px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-primary);
+  background: var(--bg-surface);
+  color: var(--accent-primary);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  box-shadow: var(--shadow-sm);
+  transition: opacity 140ms var(--ease-apple), background 140ms var(--ease-apple);
+}
+
+.ds-left-gap-zone:hover .ds-left-gap-add,
+.ds-left-gap-zone.is-active .ds-left-gap-add,
+.ds-left-gap-zone[data-active='true'] .ds-left-gap-add {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.ds-left-gap-add:hover {
+  background: var(--accent-primary);
+  color: #FFFFFF;
+}
+
+@media (max-width: 1279px) {
+  .ds-workspace-body {
+    grid-template-columns: 210px minmax(0, 1fr) 296px;
+  }
+  .ds-workspace-body[data-left-collapsed="true"] {
+    grid-template-columns: 56px minmax(0, 1fr) 296px;
+  }
+}
+
+@media (max-width: 1380px) {
+  .ds-topbar {
+    padding: 6px 10px;
+    gap: 6px;
+  }
+  .ds-topbar .ds-btn {
+    padding: 5px 8px;
+    font-size: 12px;
+  }
+}
+
+@media (max-width: 1140px) {
+  .ds-topbar-hide-narrow {
+    display: none !important;
+  }
+  .ds-topbar-show-narrow {
+    display: inline-flex !important;
+  }
+  .ds-workspace-body {
+    grid-template-columns: 184px minmax(0, 1fr) 272px;
+  }
+  .ds-workspace-body[data-left-collapsed="true"] {
+    grid-template-columns: 56px minmax(0, 1fr) 272px;
+  }
+}
+
+@media (max-width: 920px) {
+  .ds-topbar-brand { display: none; }
+  .ds-topbar-group:last-child { margin-left: auto; }
+}
+
+@media (max-width: 980px) {
+  .ds-stage-viewport {
+    padding: 12px;
+  }
+  .ds-bottom-timeline {
+    left: 10px;
+    right: 10px;
+    bottom: 10px;
+    max-height: min(180px, 34vh);
+  }
+  .ds-workspace-body {
+    grid-template-columns: 168px minmax(0, 1fr) 256px;
+  }
+  .ds-workspace-body[data-left-collapsed="true"] {
+    grid-template-columns: 48px minmax(0, 1fr) 256px;
+  }
+}
+
+.ds-studio-shell button:focus-visible,
+.ds-studio-shell input:focus-visible,
+.ds-studio-shell select:focus-visible,
+.ds-left-gap-zone:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ds-studio-shell * {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}
+
+/* 讲者专用。调度区独立滚动，等待理由与窗口名称分行，不改变预览尺寸。 */
+.ds-presenter { color: var(--text-primary); }
+.ds-presenter-body { grid-template-columns: minmax(0, 1.35fr) minmax(338px, 1fr); }
+.ds-presenter-schedule {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  border-radius: 14px;
+  padding: 0 12px 12px;
+  font-size: 14px;
+}
+.ds-schedule-heading, .ds-schedule-count, .ds-schedule-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+.ds-schedule-heading {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg-surface);
+  justify-content: space-between;
+  padding: 10px 0;
+}
+.ds-presenter-schedule p { color: var(--text-secondary); line-height: 1.6; }
+.ds-presenter-schedule .ds-btn { height: 40px; padding: 0 9px; }
+.ds-schedule-group { padding: 10px; border-radius: 10px; }
+.ds-schedule-group + .ds-schedule-group { margin-top: 10px; }
+.ds-schedule-group:not([data-depth="1"]) { border-left: 3px solid var(--series-3); }
+.ds-schedule-group h3 { font-size: 15px; margin: 0; overflow-wrap: anywhere; }
+.ds-schedule-count { margin: 6px 0 10px; color: var(--text-secondary); font-size: 13px; }
+.ds-schedule-count b { color: var(--series-5); }
+.ds-schedule-window {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr) auto;
+  gap: 3px 8px;
+  align-items: center;
+  padding: 8px 0;
+  border-top: 1px solid var(--border-hairline);
+}
+.ds-schedule-window .ds-item-pill { cursor: default; }
+.ds-schedule-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ds-schedule-time {
+  grid-column: 2 / -1;
+  color: var(--series-2);
+  overflow-wrap: anywhere;
+  font-size: 16px;
+  font-weight: 600;
+}
+.ds-schedule-time[data-waiting="true"] { color: var(--series-5); }
+.ds-schedule-window[data-status="replaced"] .ds-schedule-time,
+.ds-schedule-window[data-status="exiting"] .ds-schedule-time { color: var(--text-secondary); }
+.ds-schedule-actions { margin-top: 4px; gap: 6px; }
+.ds-presenter button:focus-visible { outline: 2px solid var(--series-4); outline-offset: -2px; }
+
+@media (max-width: 930px) {
+  .ds-presenter-body { grid-template-columns: minmax(0, 1fr) minmax(294px, 43%); gap: 8px !important; padding: 8px !important; }
+  .ds-presenter-header .ds-btn, .ds-presenter-nav .ds-btn { padding: 0 7px !important; }
+  .ds-schedule-actions .ds-btn { padding: 0 5px; font-size: 12px; gap: 4px; }
+  .ds-presenter-header { padding: 0 8px !important; }
+}
+@media (max-width: 800px) {
+  .ds-presenter-header .ds-btn { font-size: 0; width: 40px; gap: 0; }
+  .ds-presenter-nav > span { display: none; }
+  .ds-presenter-nav { justify-content: center !important; }
+}
+@media (max-height: 610px) {
+  .ds-presenter-next { display: flex; align-items: baseline; gap: 10px; padding: 8px 12px !important; }
+  .ds-presenter-next > :first-child { white-space: nowrap; margin: 0 !important; }
+  .ds-presenter-next > :nth-child(2) { min-width: 0; }
+  .ds-presenter-next > :nth-child(2) > :first-child { display: none; }
+}
+
+.ds-anchor-picker { position: absolute; inset: 0; z-index: 98; cursor: crosshair; }
+.ds-anchor-target {
+  position: absolute;
+  padding: 0;
+  border: 1px dashed var(--series-1);
+  background: transparent;
+  cursor: crosshair;
+}
+.ds-anchor-target:is(:hover,:focus-visible) { background: var(--accent-primary-soft); border-style: solid; }
+.ds-anchor-choices {
+  position: absolute;
+  inset: 50% auto auto 50%;
+  transform: translate(-50%, -50%);
+  width: min(270px, 98%);
+  max-height: 100%;
+  overflow: auto;
+  padding: 10px;
+  display: grid;
+  gap: 6px;
+  border-radius: 10px;
+  font-size: 13px;
+  cursor: default;
+}
+.ds-anchor-choices .ds-btn { min-width: 0; justify-content: space-between; }
+.ds-anchor-choices .ds-btn span { overflow: hidden; text-overflow: ellipsis; }
+
+.ds-add-window { position:absolute; top:8px; right:8px; z-index:10; display:flex; gap:1px; }
+.ds-add-window .ds-btn { padding:0; width:27px; height:27px; border-radius:12px 3px 3px 12px; }
+.ds-add-window .ds-btn + .ds-btn { width:21px; border-radius:3px 12px 12px 3px; }
+.ds-batch-actions { display:flex; flex-wrap:wrap; gap:5px; }
+.ds-batch-actions .ds-btn { flex:auto; padding:4px 6px; font-size:12px; }
+.ds-batch-hint { font-size:11px; color:var(--text-secondary); }
+.ds-batch-order { padding:2px 5px; border-radius:6px; color:white; background:var(--accent-primary); }
+.ds-left-scroll [data-batch-order] { box-shadow:inset 0 0 0 2px var(--accent-primary); }
+.ds-relations { font-size:12px; padding:6px; }
+.ds-relations ul { list-style:none; margin:0; padding:0; }
+.ds-relations ul ul { margin-left:7px; padding-left:3px; border-left:1px solid var(--border-hairline); }
+.ds-tree-row { display:grid; grid-template-columns:20px minmax(0,1fr); align-items:center; border-radius:6px; }
+.ds-tree-row:hover { background:var(--bg-elevated); }
+.ds-tree-row[data-active=true] { color:var(--accent-primary); background:var(--accent-primary-soft); font-weight:600; }
+.ds-tree-row button { display:flex; align-items:center; gap:5px; min-width:0; min-height:31px; cursor:pointer;
+  border:0; padding:3px; background:none; font:inherit; color:inherit; text-align:left; }
+.ds-tree-row svg { flex:none; }
+.ds-tree-row button span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }

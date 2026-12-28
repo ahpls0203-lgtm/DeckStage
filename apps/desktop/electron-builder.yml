@@ -1,0 +1,41 @@
+appId: com.deckstage.studio
+productName: DeckStage
+copyright: Copyright © 2026 DeckStage
+directories:
+  output: release
+files:
+  - dist/**/*
+  - "!dist/brand/after-pack.cjs"
+  - package.json
+  - "!node_modules/**/*"
+asar: true
+afterPack: ./dist/brand/after-pack.cjs
+extraResources:
+  - from: dist/main/import-worker.cjs
+    to: worker/import-worker.cjs
+win:
+  icon: dist/brand/deckstage.ico
+  target:
+    - target: dir
+      arch:
+        - x64
+    - target: nsis
+      arch:
+        - x64
+  executableName: DeckStage
+  signAndEditExecutable: false
+nsis:
+  installerIcon: dist/brand/deckstage.ico
+  uninstallerIcon: dist/brand/deckstage.ico
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  artifactName: DeckStage-${version}-win-x64-Setup.${ext}
+mac:
+  icon: dist/brand/deckstage.png
+  target:
+    - target: dir
+      arch:
+        - arm64
+  category: public.app-category.productivity

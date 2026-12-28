@@ -1,0 +1,37 @@
+{
+  "name": "@deckstage/desktop",
+  "version": "1.7.0-rc.3",
+  "private": true,
+  "description": "DeckStage — Windows 11 & macOS Spatial Layered PPT Studio",
+  "main": "dist/main/index.cjs",
+  "scripts": {
+    "dev": "pnpm build:player && vite --port 5179",
+    "build:player": "node scripts/build-player.mjs",
+    "build:main": "node scripts/build-main.mjs",
+    "build:renderer": "vite build",
+    "build": "pnpm build:player && pnpm build:renderer && pnpm build:main",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "electron .",
+    "package:win": "electron-builder --win nsis zip --x64 --config electron-builder.yml",
+    "package:mac": "electron-builder --mac dir --arm64 --config electron-builder.yml"
+  },
+  "dependencies": {
+    "@deckstage/assets": "workspace:*",
+    "@deckstage/playback": "workspace:*",
+    "@deckstage/pptx": "workspace:*",
+    "@deckstage/project": "workspace:*",
+    "@deckstage/ui": "workspace:*",
+    "lucide-react": "^0.468.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "@vitejs/plugin-react": "^4.3.4",
+    "electron": "^33.3.1",
+    "electron-builder": "^25.1.8",
+    "esbuild": "^0.24.2",
+    "vite": "^6.0.6"
+  }
+}
