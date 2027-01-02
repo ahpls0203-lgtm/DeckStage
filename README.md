@@ -1,8 +1,8 @@
 # DeckStage
 
-[Windows x64 安装版](https://github.com/ahpls0203-lgtm/DeckStage/releases/download/v1.7.0-rc.3/DeckStage-1.7.0-rc.3-win-x64-Setup.exe) · [Windows x64 便携版](https://github.com/ahpls0203-lgtm/DeckStage/releases/download/v1.7.0-rc.3/DeckStage-1.7.0-rc.3-win.zip) · [图文安装与使用教程](docs/Install.zh-CN.md) · [更新说明](https://github.com/ahpls0203-lgtm/DeckStage/releases/tag/v1.7.0-rc.3) · [SHA-256](https://github.com/ahpls0203-lgtm/DeckStage/releases/download/v1.7.0-rc.3/SHA256SUMS.txt)
+[Windows x64 安装版](https://github.com/ahpls0203-lgtm/DeckStage/releases/download/v1.8.0-rc.1/DeckStage-1.8.0-rc.1-win-x64-Setup.exe) · [Windows x64 便携版](https://github.com/ahpls0203-lgtm/DeckStage/releases/download/v1.8.0-rc.1/DeckStage-1.8.0-rc.1-win.zip) · [图文安装与使用教程](docs/Install.zh-CN.md) · [更新说明](https://github.com/ahpls0203-lgtm/DeckStage/releases/tag/v1.8.0-rc.1) · [SHA-256](https://github.com/ahpls0203-lgtm/DeckStage/releases/download/v1.8.0-rc.1/SHA256SUMS.txt)
 
-Windows x64 候选版。安装包和便携包均未签名。建议先用练习稿彩排。
+Windows x64 会场预发布版，仅供练习稿测试。安装包和便携包均未签名。建议先用练习稿彩排。
 
 [Code signing policy](docs/CODE_SIGNING.md) · [隐私政策 / Privacy policy](docs/PRIVACY.md) · [Windows 自动构建](https://github.com/ahpls0203-lgtm/DeckStage/actions/workflows/windows.yml)
 
@@ -10,9 +10,9 @@ DeckStage is an offline presentation studio and player for Windows. Combine slid
 
 ![工作台导入合成演示稿](docs/Studio.png)
 
-[查看网页放映截图](https://github.com/ahpls0203-lgtm/DeckStage/releases/download/v1.7.0-rc.3/Show.png)
+[查看会前彩排截图](docs/Rehearsal.png)
 
-**PPTX 多层演示工作台与离线播放器 · 1.7.0-rc.3**
+**PPTX 多层演示工作台与离线播放器 · 1.8.0-rc.1**
 
 把多份 PowerPoint 文稿中的页面放进同一场演示。主线按顺序播放，需要补充材料时点击热点展开子页，讲完关闭弹窗，继续原来的页面。演讲者和观众可以使用不同窗口。
 
@@ -52,7 +52,9 @@ pnpm --filter @deckstage/desktop start
 
 ## 当前版本
 
-本版调整了方框标记。方框保持正放，缺口沿四边顺时针移动，固定时暂停，解除后继续。当前为候选版本。Windows 11 安装卸载、Edge、原生 PowerPoint 对照、物理双屏及外放效果还需在目标环境验证。建议在正式演示前完整彩排。
+新增会前彩排、翻页笔检查、定格与黑屏、临时查看和返回原现场。放映中可检查输出设备变化，独立包支持异常中断后尝试恢复。
+
+本版仅供受控试用。一次耐久测试中重新打开三路视频后出现暂停，恰逢音频输出变化，未能确认原因。后续复测未复现同一异常。请使用练习稿，在目标设备上检查声音和画面。Windows 11 安装卸载、Edge、原生 PowerPoint 对照、物理双屏、翻页笔和外放效果仍待实测。
 
 第三方 [PPTX2HTML](https://github.com/g21589/PPTX2HTML) 的解析代码和合成动画测试样本保留其 [MIT 许可](packages/pptx/vendor/pptx2html/LICENSE)。本仓库不包含演示原稿、用户工程、导出成品或安装包。
 

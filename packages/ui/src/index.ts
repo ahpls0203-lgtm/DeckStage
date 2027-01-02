@@ -15,6 +15,7 @@ export * from './components/PopupChrome.js';
 export * from './components/VertexShapeEditor.js';
 export * from './components/AudienceStage.js';
 export * from './components/PresenterView.js';
+export * from './components/usePlaybackKeys.js';
 export * from './components/StudioWorkbench.js';
 export * from './components/studio/workbench-store.js';
 export * from './components/studio/StudioLeftRail.js';

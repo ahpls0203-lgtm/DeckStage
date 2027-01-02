@@ -1,8 +1,9 @@
-import React, { useEffect, useLayoutEffect, useRef } from 'react';
+import React, { useLayoutEffect, useRef } from 'react';
 import {
   buildShadowStripCss,
   embeddedFaces,
   computeFitLayout,
+  type AnimationRecoveryState,
   type FitMode,
   type MediaPlaybackRecoveryState,
   matchMediaInstance,
@@ -14,6 +15,7 @@ import {
 import { drawDirectPictures } from '../runtime/direct-picture.js';
 import { layoutText } from '@deckstage/pptx/runtime';
 import { useIsPresent } from 'motion/react';
+import type { StageRuntime } from '../runtime/stage-runtime.js';
 import { MediaPlayback } from '../runtime/media-playback.js';
 import {
   SlideAnimationSession,
@@ -33,6 +35,9 @@ export interface SlideRendererProps {
   stripCss?: string;
   transparentHost?: boolean;
   mediaLayerKey?: string;
+  mediaRunId?: string;
+  stageRuntime?: StageRuntime;
+  restoredAnimationStates?: Record<string, AnimationRecoveryState>;
   restoredMediaStates?: Record<string, MediaPlaybackRecoveryState>;
   onMediaStateReport?: (mediaKey: string, state: MediaPlaybackRecoveryState) => void;
   onMediaEnded?: (mediaSlotId: string) => void;
@@ -82,7 +87,7 @@ function releaseVideoElement(video: HTMLMediaElement): void {
 }
 
 // 动画时钟启动前完成逐个实例的绑定和初始声音设置，任何歧义均保持暂停且静音。
-function bindMedia(elements: HTMLMediaElement[], scene: SlideScene, held: boolean) {
+function bindMedia(elements: HTMLMediaElement[], scene: SlideScene, held: boolean, runtime?: StageRuntime) {
   const refs = elements.map(m => {
     const owner = m.closest<HTMLElement>('.pp-media[data-spid]');
     return mediaObject(owner?.dataset.layer ?? '', owner?.dataset.spid ?? '', m.localName,
@@ -103,7 +108,7 @@ function bindMedia(elements: HTMLMediaElement[], scene: SlideScene, held: boolea
     }
     m.dataset.mediaSlotId = slot.slotId;
     slots.set(m, slot);
-    const control = new MediaPlayback(m, slot.autoPlay, held);
+    const control = new MediaPlayback(m, slot.autoPlay, held, runtime?.starts);
     control.setAudio(slot.muted, slot.volume);
     controls.set(m, control);
     if (ref.layer === 'slide') mediaBySpid.set(ref.objectId, control);
@@ -134,6 +139,9 @@ export const SlideRenderer: React.FC<SlideRendererProps> = React.memo(
     stripCss,
     transparentHost = false,
     mediaLayerKey = 'main',
+    mediaRunId = scene.sceneId,
+    stageRuntime,
+    restoredAnimationStates,
     restoredMediaStates,
     onMediaStateReport,
     onMediaEnded,
@@ -161,7 +169,7 @@ export const SlideRenderer: React.FC<SlideRendererProps> = React.memo(
     const layout = computeFitLayout(width, height, scene.width, scene.height, fitMode);
 
     // Mount isolated Shadow DOM content when scene or mode changes
-    useEffect(() => {
+    useLayoutEffect(() => {
       const host = hostRef.current;
       if (!host) return;
       if (!shadowRef.current) {
@@ -171,7 +179,9 @@ export const SlideRenderer: React.FC<SlideRendererProps> = React.memo(
 
       // Strip videos in thumbnail mode so left rail / presenter preview never allocate decoders,
       // while preserving poster images when available so video slides don't turn into black boxes.
-      let html = scene.html;
+      // 仅原播放器有权启动媒体。模板先移除自动播放，避免节点接入文档时抢先解码出声。
+      let html = scene.html.replace(/<(video|audio)\b[^>]*>/gi, tag =>
+        tag.replace(/\sautoplay(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?/gi, ''));
       if (mode === 'thumbnail') {
         html = html.replace(/<video\b([^>]*)>[\s\S]*?<\/video>/gi, (_full, attrs: string) => {
           const posterMatch = attrs.match(/\bposter=["']([^"']+)["']/i);
@@ -180,6 +190,10 @@ export const SlideRenderer: React.FC<SlideRendererProps> = React.memo(
           }
           return '<div class="ds-vid-thumb-badge">▶ 视频</div>';
         });
+      }
+
+      if (mode === 'thumbnail') {
+        html = html.replace(/<audio\b[^>]*>[\s\S]*?<\/audio>/gi, '');
       }
 
       const effectiveStripCss =
@@ -200,6 +214,9 @@ export const SlideRenderer: React.FC<SlideRendererProps> = React.memo(
             transform: none !important;
             -webkit-font-smoothing: antialiased;
             text-rendering: geometricPrecision;
+          }
+          :host([data-frozen]) *, :host([data-frozen]) *::before, :host([data-frozen]) *::after {
+            animation-play-state: paused !important;
           }
           .pp-media-btn {
             display: none !important;
@@ -243,11 +260,12 @@ export const SlideRenderer: React.FC<SlideRendererProps> = React.memo(
 
       const slideEl = shadow.querySelector('.pp-slide') as HTMLElement | null;
       const mediaEls = Array.from(shadow.querySelectorAll('video,audio')) as HTMLMediaElement[];
-      const binding = mode === 'live' ? bindMedia(mediaEls, scene, videosPaused) : undefined;
+      const binding = mode === 'live' ? bindMedia(mediaEls, scene, videosPaused, stageRuntime) : undefined;
       mediaElsRef.current = mediaEls;
       controlsRef.current = binding?.controls ?? new Map();
 
       const cleanups: Array<() => void> = [];
+      let fontsReady = Promise.resolve(true);
 
       // Shadow DOM 的 @font-face 不能保证进入文档字体集。同名字族用本页独立别名，避免串稿。
       if (slideEl && effectiveCss.includes('@font-face')) {
@@ -271,9 +289,10 @@ export const SlideRenderer: React.FC<SlideRendererProps> = React.memo(
           }).join(',');
         }
         let disposed = false;
-        void Promise.allSettled(loaded.map(f => f.load())).then(() => {
+        fontsReady = Promise.allSettled(loaded.map(f => f.load())).then(results => {
           if (!disposed && slideEl.isConnected) layoutText(slideEl);
-        });
+          return results.every(result => result.status === 'fulfilled');
+        }).catch(() => false);
         cleanups.push(() => {
           disposed = true;
           loaded.forEach(font => document.fonts.delete(font));
@@ -289,6 +308,7 @@ export const SlideRenderer: React.FC<SlideRendererProps> = React.memo(
           animSession = new SlideAnimationSession(slideEl, timing, scene.width, scene.height, {
             loopAuto: playEndMode === 'loop',
             paused: videosPaused,
+            restored: restoredAnimationStates?.[`${mediaLayerKey}:${scene.sceneId}`],
             mediaBySpid: binding?.mediaBySpid,
           });
           animSessionRef.current = animSession;
@@ -384,24 +404,24 @@ export const SlideRenderer: React.FC<SlideRendererProps> = React.memo(
           cleanups.push(() => m.removeEventListener('loadedmetadata', control.apply));
 
           // 只从仍挂载的实际视频接收完成与失败。原稿剪去的尾长和工程绝对出点分开。
-          const liveVideo = () => m instanceof HTMLVideoElement && m.isConnected &&
+          const liveMedia = () => m.isConnected &&
             controlsRef.current.get(m) === control && !videosPausedRef.current;
           let finished = false;
           let hasFailed = false;
           const failed = (event?: Event) => {
-            if ((event && (!event.isTrusted || !m.error)) || !liveVideo() || hasFailed) return;
+            if ((event && (!event.isTrusted || !m.error)) || !liveMedia() || hasFailed) return;
             control.onPlayIntent?.(false);
             hasFailed = true;
             onMediaFailedRef.current?.(slotId, false);
           };
           const playing = (event: Event) => {
-            if (!event.isTrusted || !liveVideo() || m.paused || m.error) return;
+            if (!event.isTrusted || !liveMedia() || m.paused || m.error) return;
             finished = false;
             if (hasFailed) onMediaFailedRef.current?.(slotId, true);
             hasFailed = false;
           };
           const complete = () => {
-            if (finished || !liveVideo() || m.loop || m.error || m.seeking) return;
+            if (!(m instanceof HTMLVideoElement) || finished || !liveMedia() || m.loop || m.error || m.seeking) return;
             finished = true;
             onMediaEndedRef.current?.(slotId);
           };
@@ -420,17 +440,13 @@ export const SlideRenderer: React.FC<SlideRendererProps> = React.memo(
 
           let lastReportedAt = 0;
           const reportState = (force: boolean) => {
-            if (!onMediaStateReportRef.current) return;
+            if (!onMediaStateReportRef.current || !liveMedia() || m.error || m.seeking) return;
             // Do not overwrite restored timecode with 0 while waiting for initial metadata seek
             if (control.waitingForSeek) return;
             const now = Date.now();
             if (!force && now - lastReportedAt < 350) return;
             lastReportedAt = now;
-            onMediaStateReportRef.current(mediaKey, {
-              currentTime: Number.isFinite(m.currentTime) && m.currentTime >= 0 ? m.currentTime : 0,
-              paused: m.paused,
-              ended: m.ended || (control.trimmed && !m.loop),
-            });
+            onMediaStateReportRef.current(mediaKey, control.snapshot(mediaRunId));
           };
 
           const onTimeReport = () => reportState(false);
@@ -454,8 +470,9 @@ export const SlideRenderer: React.FC<SlideRendererProps> = React.memo(
           m.addEventListener('ended', handleEnded);
           cleanups.push(() => m.removeEventListener('ended', handleEnded));
 
-          control.initialize(initialSeekSec, shouldAutoResume, !!restored,
-            !!restored?.ended && (slot.trimOutMs !== undefined || tailMs > 0 || trimStartSec > 0));
+          // 新快照由动画命令记录去重。旧快照缺动画信息时继续屏蔽初始自动链。
+          control.initialize(initialSeekSec, shouldAutoResume, !!restored && !restoredAnimationStates,
+            !!restored?.ended && (slot.trimOutMs !== undefined || tailMs > 0 || trimStartSec > 0), restored);
         });
       } else if (mode === 'editor') {
         mediaEls.forEach((m) => {
@@ -464,8 +481,15 @@ export const SlideRenderer: React.FC<SlideRendererProps> = React.memo(
         });
       }
 
+      if (stageRuntime && binding) {
+        cleanups.push(stageRuntime.register({
+          scene, layerKey: mediaLayerKey, runId: mediaRunId, shadow,
+          controls: binding.controls, animation: animSession, fontsReady,
+        }));
+      }
       return () => {
         animSession?.destroy();
+        for (const control of controlsRef.current.values()) control.destroy();
         animSessionRef.current = null;
         for (const fn of cleanups) fn();
         for (const m of mediaEls) {
@@ -474,7 +498,7 @@ export const SlideRenderer: React.FC<SlideRendererProps> = React.memo(
         controlsRef.current.clear();
         mediaElsRef.current = [];
       };
-    }, [scene.sceneId, scene.html, scene.css, sharedCss, scene.width, scene.height, mode, playEndMode, plateMode, stripCss]);
+    }, [scene.sceneId, scene.html, scene.css, sharedCss, scene.width, scene.height, mode, playEndMode, plateMode, stripCss, mediaLayerKey, mediaRunId, stageRuntime]);
 
     // 仅更新控制值时不重建媒体元素或重置进度。
     useLayoutEffect(() => {
@@ -511,6 +535,9 @@ export const SlideRenderer: React.FC<SlideRendererProps> = React.memo(
       >
         <div
           ref={hostRef}
+          data-layer-scene-id={scene.sceneId}
+          data-layer-key={mediaLayerKey}
+          data-frozen={videosPaused || undefined}
           style={{
             position: 'absolute',
             left: layout.contentRect.x,

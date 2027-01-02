@@ -1,3 +1,7 @@
+import { registerRehearsal } from './rehearsal.js';
+import { StandaloneRecovery } from './standalone-recovery.js';
+import { VenueWindows } from './venue-windows.js';
+import type { OutputAction } from '../shared/output.js';
 import { confirmFonts, probeFonts } from './font-probe.js';
 import fs from 'node:fs';
 import { fileDigest, hasSourceEvidence, inspectDelivery, requireDelivery } from './delivery.js';
@@ -46,14 +50,18 @@ function releasePreview() {
 let mediaQueue: MediaToolQueue;
 
 let studioWin: BrowserWindow | null = null;
-let audienceWin: BrowserWindow | null = null;
-let presenterWin: BrowserWindow | null = null;
+let venue: VenueWindows | undefined;
+let rehearsal: ReturnType<typeof registerRehearsal> | undefined;
+let standalone: StandaloneRecovery | undefined;
+let stopping: Promise<import('../shared/ipc.js').RecoveryReceipt> | undefined;
+let recordWarning = '';
 
 // Authoritative presentation runtime state in Main process (syncs Audience + Presenter)
 let activePresentationProject: DeckProject | null = null;
 let stopMediaWatch: (() => void) | undefined;
 let mediaWarning = '';
 let supplyWarning = '';
+let stageWarning = '';
 let lastStartupCheckMs: number | undefined;
 type MediaEvent = Extract<PlaybackCommand, { type: 'media-ended' | 'media-failed' | 'media-recovered' }>;
 const playbackIssues = new Map<string, MediaEvent>();
@@ -78,6 +86,8 @@ function playingScene(event: MediaEvent) {
 function notifyMediaIssues() {
   const messages = new Set<string>();
   if (supplyWarning) messages.add(supplyWarning);
+  if (stageWarning) messages.add(stageWarning);
+  if (recordWarning) messages.add(recordWarning);
   for (const [key, event] of playbackIssues) {
     const scene = playingScene(event);
     const slot = scene?.mediaSlots.find(s => s.slotId === event.mediaSlotId);
@@ -91,7 +101,7 @@ function notifyMediaIssues() {
   const next = [...messages].join('\n');
   if (mediaWarning === next) return;
   mediaWarning = next;
-  const operator = presenterWin ?? audienceWin;
+  const operator = venue?.presenter;
   if (operator && !operator.isDestroyed()) operator.webContents.send('deckstage:media-warning', next);
 }
 let checkingStandalone = false;
@@ -105,7 +115,6 @@ let activeEngine: PlaybackEngine | null = null;
 let latestPlaybackState: StagePlaybackState | null = null;
 let currentPenTool: 'none' | 'laser' | 'pen' = 'none';
 let isOfflineShowMode = false;
-let offlineError: string | undefined;
 
 const windowRoleMap = new WeakMap<Electron.WebContents, WindowRole>();
 
@@ -168,6 +177,7 @@ function applyNativeWindowTheme(theme: 'light' | 'dark'): void {
   if (studioWin && !studioWin.isDestroyed()) {
     studioWin.setBackgroundColor(bgColor);
   }
+  const presenterWin = venue?.presenter;
   if (presenterWin && !presenterWin.isDestroyed()) {
     presenterWin.setBackgroundColor(bgColor);
   }
@@ -280,7 +290,10 @@ async function registerProjectAssets(
     let available = fs.existsSync(resolvedPptx) && hasSourceEvidence(project, src);
     if (available && (src.packageHash || Object.keys(src.assets).length)) {
       try {
-        src = await rebuildSourceIndex(src, resolvedPptx, 'quick');
+        // 旧格式只有条目 CRC。首次关联时逐流核验，补齐本次会话需要的摘要，不回写工程。
+        // 新格式丢失凭据时已由 hasSourceEvidence 拦截，不能借旧稿兼容路径补签。
+        const needsProof = !src.packageHash || Object.values(src.assets).some(asset => !asset.sha256);
+        src = await rebuildSourceIndex(src, resolvedPptx, needsProof ? 'full' : 'quick');
       } catch {
         available = false;
       }
@@ -321,6 +334,16 @@ async function registerProjectAssets(
 
 const liveRecoveryCoordinator = new LiveRecoveryCoordinator({
   persist: async (portable, snapshot, context) => {
+    const vault = standalone;
+    if (vault) {
+      const result = await vault.persist(snapshot);
+      const warning = result.ok ? '' : (result.error || '无法更新现场记录，已保留上次完整现场。');
+      if (standalone === vault && warning !== recordWarning) {
+        recordWarning = warning;
+        notifyMediaIssues();
+      }
+      return result;
+    }
     const result = await getRecoveryStore().saveLiveSnapshot(portable, snapshot, context);
     if (context && result.ok) context.cursor = result.cursor;
     if (!result.ok && studioWin && !studioWin.isDestroyed()) {
@@ -343,6 +366,9 @@ function prewarmMainVideos(sceneId: string | null) {
 }
 
 function broadcastPlaybackState(state: StagePlaybackState): void {
+  const audienceWin = venue?.audience, presenterWin = venue?.presenter;
+  const previous = latestPlaybackState?.live;
+  venue?.sync(state);
   if (latestPlaybackState?.currentMainSceneId !== state.currentMainSceneId) prewarmMainVideos(state.currentMainSceneId);
   latestPlaybackState = state;
   if (playbackIssues.size) notifyMediaIssues();
@@ -352,10 +378,15 @@ function broadcastPlaybackState(state: StagePlaybackState): void {
   if (presenterWin && !presenterWin.isDestroyed()) {
     presenterWin.webContents.send('deckstage:playback-state', activeEngine?.getPresenterState() ?? state);
   }
-  liveRecoveryCoordinator.notifyPlaybackStateChanged();
+  const cut = previous?.pending;
+  // 定位、送出和返回只记录完成回执后的现场。保护动作仍先止音，不等待写盘。
+  const committed = !!cut && !state.live?.pending && !state.live?.fault;
+  const protectedNow = previous && previous.mode !== state.live?.mode && state.live?.mode !== 'live';
+  liveRecoveryCoordinator.notifyPlaybackStateChanged(committed || !!protectedNow);
 }
 
 function broadcastPenTool(tool: 'none' | 'laser' | 'pen'): void {
+  const audienceWin = venue?.audience, presenterWin = venue?.presenter;
   currentPenTool = tool;
   if (audienceWin && !audienceWin.isDestroyed()) {
     audienceWin.webContents.send('deckstage:pen-tool', tool);
@@ -372,7 +403,7 @@ function broadcastPenTool(tool: 'none' | 'laser' | 'pen'): void {
 function closePresentationWindowsOnly() {
   stopMediaWatch?.();
   stopMediaWatch = undefined;
-  mediaWarning = supplyWarning = '';
+  mediaWarning = stageWarning = supplyWarning = recordWarning = '';
   playbackIssues.clear();
   const receipt = liveRecoveryCoordinator.endSession();
   assetServer?.prewarmVideos([]);
@@ -381,30 +412,57 @@ function closePresentationWindowsOnly() {
   latestPlaybackState = null;
   currentPenTool = 'none';
 
-  const a = audienceWin;
-  const p = presenterWin;
-  audienceWin = null;
-  presenterWin = null;
-  if (a && !a.isDestroyed()) a.close();
-  if (p && !p.isDestroyed()) p.close();
+  const ending = venue;
+  venue = undefined;
+  ending?.dispose();
+  activePresentationProject = null;
   return receipt;
 }
 
 /**
  * Explicitly stop the active presentation (and quit if launched in standalone offline show mode).
  */
-async function stopPresentationWindows() {
-  cancelPendingStart();
-  const receipt = await closePresentationWindowsOnly();
-  if (isOfflineShowMode) app.quit();
-  return receipt;
+function stopPresentationWindows(confirmed = false) {
+  // 关闭最后一个原生窗时也会触发 window-all-closed，必须等本次写盘和清理做完才能退出。
+  return stopping ??= Promise.resolve().then(() => finishPresentation(confirmed))
+    .finally(() => { stopping = undefined; });
 }
 
-// 镜像或重叠的桌面不能单独承载讲者信息。
-function separateDisplays(first: Electron.Display, second: Electron.Display): boolean {
-  const a = first.bounds, b = second.bounds;
-  return first.id !== second.id && (b.x >= a.x + a.width || a.x >= b.x + b.width ||
-    b.y >= a.y + a.height || a.y >= b.y + b.height);
+async function closeStandalone(vault = standalone) {
+  if (!vault) return;
+  try {
+    await vault.close();
+  } catch {
+    // 占用标记可能已被移走。不能重试删除他人占用，也不能让末窗关闭后的退场中断。
+    console.warn('未能释放本次离线放映的占用标记，已停止清理。');
+  } finally {
+    if (standalone === vault) standalone = undefined;
+  }
+}
+
+async function finishPresentation(confirmed: boolean) {
+  cancelPendingStart();
+  const vault = standalone;
+  const receipt = await closePresentationWindowsOnly();
+  if (vault) {
+    // 只有主动结束才作废这个包的记录。异常退出仅释放占用。
+    if (confirmed) {
+      const result = await vault.clear();
+      if (!result.ok) {
+        await dialog.showMessageBox({ type: 'warning', message: '放映已结束，未能清除这次记录。',
+          detail: '下次打开时，请选择放弃并重新开始。', buttons: ['知道了'] });
+      }
+    }
+    await closeStandalone(vault);
+  } else if (confirmed && receipt.ok && receipt.cursor) {
+    // 主动结束只清理这一次成功写完的现场，不碰草稿和其他场次。
+    await getRecoveryStore().clearScope('live', receipt.cursor).catch(() => {
+      studioWin?.webContents.send('deckstage:recovery-error', '现场已关闭，上次记录仍保留。');
+    });
+  }
+  if (isOfflineShowMode) await quitAfterLastWindow();
+  else if (!venue && !pendingStart && studioWin && !studioWin.isDestroyed() && studioWin.isFocusable()) studioWin.show();
+  return receipt;
 }
 
 async function launchPresentationWindows(
@@ -415,8 +473,10 @@ async function launchPresentationWindows(
   context?: RecoveryContext,
   offlineBaseDir?: string,
   owner?: Electron.WebContents,
-  id?: string
+  id?: string,
+  vault?: StandaloneRecovery
 ): Promise<{ ok: boolean; dualScreen: boolean }> {
+  if (stopping || standalone || rehearsal?.active()) return { ok: false, dualScreen: false };
   cancelPendingStart();
   const request = { controller: new AbortController(), id, owner };
   pendingStart = request;
@@ -426,7 +486,7 @@ async function launchPresentationWindows(
   let checked: DeckProject;
   const start = performance.now();
   let checkMs = 0, dialogMs = 0;
-  const ask = confirmFonts('放映', studioWin ?? undefined);
+  const ask = confirmFonts('放映', studioWin ?? undefined, !!offlineBaseDir);
   try {
     checked = await requireDelivery(DeckProjectSchema.parse(dehydrateMediaUrls(project)), {
       mode: 'quick', offline: !!offlineBaseDir, fontProbe: probeFonts, signal: request.controller.signal,
@@ -443,6 +503,15 @@ async function launchPresentationWindows(
     if (expired()) return canceled;
     await closePresentationWindowsOnly();
     if (expired()) return canceled;
+    if (vault) {
+      const startup = await vault.start(async options => (await dialog.showMessageBox(options)).response);
+      if (expired() || startup.cancelled) {
+        await vault.close();
+        return canceled;
+      }
+      restoreSnapshot = startup.snapshot;
+      standalone = vault;
+    }
   } catch (error) {
     if (expired()) return canceled;
     throw error;
@@ -453,6 +522,7 @@ async function launchPresentationWindows(
   for (const src of Object.values(checked.sources)) assetServer.registerAssets(src.originalPath, src.assets);
   activePresentationProject = rehydrateMediaUrls(checked, id => assetServer.getMediaUrl(id));
   const sessionEngine = new PlaybackEngine(activePresentationProject, {
+    requireStageAck: true,
     onStateChange: (state) => broadcastPlaybackState(state),
   });
   activeEngine = sessionEngine;
@@ -460,7 +530,7 @@ async function launchPresentationWindows(
     sessionEngine.dispatch({
       type: 'restore-snapshot',
       snapshot: restoreSnapshot,
-      pauseOnRestore: pauseOnRestore ?? true,
+      pauseOnRestore: true,
     });
   } else if (startSceneId && activePresentationProject.scenes[startSceneId]) {
     sessionEngine.dispatch({ type: 'nav-goto', sceneId: startSceneId });
@@ -468,107 +538,45 @@ async function launchPresentationWindows(
   latestPlaybackState = sessionEngine.getState();
   prewarmMainVideos(latestPlaybackState.currentMainSceneId);
 
-  const displays = screen.getAllDisplays();
-  const primary = screen.getPrimaryDisplay();
-  const secondary = displays.find(d => separateDisplays(primary, d));
-  const dualScreen = Boolean(secondary);
-
-  const audienceDisplay = secondary ?? primary;
-  const createdAudience = new BrowserWindow({
-    icon: appIcon,
-    x: audienceDisplay.bounds.x,
-    y: audienceDisplay.bounds.y,
-    width: audienceDisplay.bounds.width,
-    height: audienceDisplay.bounds.height,
-    fullscreen: true,
-    frame: false,
-    backgroundColor: '#000000',
-    autoHideMenuBar: true,
-    webPreferences: {
-      preload: getPreloadPath(),
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
-    },
-  });
-  audienceWin = createdAudience;
-
+  // 工作台和文件弹窗不能在断屏重排时顶到观众屏。
+  if (studioWin && !studioWin.isDestroyed()) studioWin.hide();
+  try {
+    venue = new VenueWindows({
+      icon: appIcon, preload: getPreloadPath(), offline: isOfflineShowMode,
+      load: loadWindowContent, state: () => sessionEngine.getState(),
+      send: command => { if (activeEngine === sessionEngine) sessionEngine.dispatch(command); },
+      rebind: (before, after) => liveRecoveryCoordinator.replaceAudience(before, after),
+      closing: () => isQuittingAfterLiveFlush,
+      end: () => { if (activeEngine === sessionEngine) void stopPresentationWindows(true); },
+      warn: () => { if (venue?.presenter) venue.presenter.webContents.send('deckstage:media-warning', mediaWarning); },
+    });
+  } catch (error) {
+    await closePresentationWindowsOnly();
+    await closeStandalone();
+    studioWin?.show();
+    throw error;
+  }
+  const dualScreen = venue.dual;
   const portableForSession = dehydrateMediaUrls(activePresentationProject);
   liveRecoveryCoordinator.beginSession({
     context: context ?? { key: randomUUID() },
-    audienceSender: createdAudience.webContents,
+    audienceSender: venue.audience.webContents,
     portableProject: portableForSession,
-    exportSnapshot: (mediaStates) => sessionEngine.exportRecoverySnapshot(undefined, mediaStates),
+    exportSnapshot: (mediaStates) => sessionEngine.exportStableRecoverySnapshot(undefined, mediaStates),
     initialMediaStates: restoreSnapshot?.mediaStates,
   });
 
-  loadWindowContent(createdAudience, isOfflineShowMode ? 'show-offline' : 'audience');
-  createdAudience.on('closed', () => {
-    if (audienceWin !== createdAudience) return;
-    cancelPendingStart();
-    closePresentationWindowsOnly();
-    if (isOfflineShowMode) app.quit();
-  });
-
-  if (dualScreen) {
-    const { x, y, width, height } = primary.workArea;
-    const dx = width >= 960 + 48 ? 24 : 0;
-    const dy = height >= 640 + 48 ? 24 : 0;
-    const createdPresenter = new BrowserWindow({
-      icon: appIcon,
-      x: x + dx,
-      y: y + dy,
-      width: Math.min(1360, width - dx * 2),
-      height: Math.min(860, height - dy * 2),
-      minWidth: Math.min(960, width),
-      minHeight: Math.min(640, height),
-      backgroundColor: '#050507',
-      title: `DeckStage 讲者控制台 — ${project.name}`,
-      autoHideMenuBar: true,
-      webPreferences: {
-        preload: getPreloadPath(),
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true,
-      },
-    });
-    presenterWin = createdPresenter;
-    loadWindowContent(createdPresenter, 'presenter');
-    // 拔掉放映屏或讲者屏时先撤下私有窗口，再让观众画面回到主屏。无关显示器移除不切换。
-    const singleScreen = () => {
-      if (presenterWin !== createdPresenter || audienceWin !== createdAudience) return;
-      presenterWin = null;
-      createdPresenter.hide();
-      createdPresenter.destroy();
-      createdAudience.setBounds(screen.getPrimaryDisplay().bounds);
-      if (!createdAudience.isFullScreen()) createdAudience.setFullScreen(true);
-    };
-    const onRemoved = (_event: Electron.Event, display: Electron.Display) => {
-      if (display.id === primary.id || display.id === audienceDisplay.id) singleScreen();
-    };
-    const onMetrics = () => {
-      const current = screen.getAllDisplays();
-      const a = current.find(d => d.id === primary.id);
-      const b = current.find(d => d.id === audienceDisplay.id);
-      if (!a || !b || !separateDisplays(a, b)) singleScreen();
-    };
-    screen.on('display-removed', onRemoved);
-    screen.on('display-metrics-changed', onMetrics);
-    createdPresenter.on('closed', () => {
-      screen.off('display-removed', onRemoved);
-      screen.off('display-metrics-changed', onMetrics);
-      if (presenterWin !== createdPresenter) return;
-      presenterWin = null;
-      if (audienceWin && !audienceWin.isDestroyed()) {
-        audienceWin.close();
-      }
-    });
-  }
-
   stopMediaWatch = watchPresentationMedia(checked, pins, !!offlineBaseDir,
     src => assetServer.registerAssets(src.originalPath, src.assets), message => {
+      if (activeEngine !== sessionEngine) return;
       supplyWarning = message;
       notifyMediaIssues();
+      if (message && !venue?.blocked) {
+        venue?.muteAudience();
+        sessionEngine.dispatch({ type:'stage-protect', reason: '素材连接已中断，正在核对原文件。' });
+      } else if (!message && latestPlaybackState?.live?.fault === '素材连接已中断，正在核对原文件。') {
+        sessionEngine.dispatch({type: 'stage-clear-fault'});
+      }
     });
   return { ok: true, dualScreen };
 }
@@ -612,10 +620,12 @@ function createStudioWindow(): void {
 }
 
 function detectOfflineShowManifest(): { manifestPath: string; baseDir: string } | null {
-  const candidates = [
-    path.dirname(process.execPath),
-    process.cwd(),
-  ];
+  const runtime = path.dirname(process.execPath);
+  // 离线启动器丢了清单也不能退入个人项目库或误开工作目录中的另一份稿件。
+  if (path.basename(process.execPath).toLowerCase() === '开始放映.exe') {
+    return { manifestPath: path.join(runtime, 'show', 'manifest.json'), baseDir: runtime };
+  }
+  const candidates = [runtime, process.cwd()];
   for (const dir of candidates) {
     const mp = path.join(dir, 'show', 'manifest.json');
     if (fs.existsSync(mp)) {
@@ -641,9 +651,9 @@ function registerIpcHandlers(): void {
     const role = windowRoleMap.get(event.sender) ?? 'studio';
     return {
       role,
-      offlineError: role === 'studio' ? offlineError : undefined,
       startupCheckMs: role === 'studio' ? undefined : lastStartupCheckMs,
-      mediaWarning: event.sender === (presenterWin ?? audienceWin)?.webContents ? mediaWarning : undefined,
+      output: role === 'studio' || role === 'offline-check' ? undefined : venue?.info(),
+      mediaWarning: event.sender === venue?.presenter?.webContents ? mediaWarning : undefined,
       project: role === 'studio' ? null : activePresentationProject,
       state: role === 'studio' ? null : role === 'presenter' ? activeEngine?.getPresenterState() ?? null : latestPlaybackState,
       penTool: currentPenTool,
@@ -1014,6 +1024,7 @@ function registerIpcHandlers(): void {
       context?: RecoveryContext,
       id?: string
     ) => {
+      if (event.sender !== studioWin?.webContents) return { ok: false, dualScreen: false };
       return launchPresentationWindows(project, startSceneId, restoreSnapshot, pauseOnRestore, context,
         undefined, event.sender, id);
     }
@@ -1026,9 +1037,32 @@ function registerIpcHandlers(): void {
     }
     if (pendingStart?.owner === event.sender && pendingStart.id === id) cancelPendingStart();
   });
-  ipcMain.handle('deckstage:stop-presentation', () => stopPresentationWindows());
+  ipcMain.handle('deckstage:stop-presentation', event => {
+    if (event.sender !== venue?.operator.webContents && event.sender !== studioWin?.webContents) return {ok:false};
+    return stopPresentationWindows(event.sender === venue?.operator.webContents);
+  });
+  ipcMain.handle('deckstage:output', (event, action: OutputAction) => venue?.action(event.sender, action));
 
-  ipcMain.handle('deckstage:playback-command', async (event, cmd: PlaybackCommand) => {
+  ipcMain.handle('deckstage:playback-command', (event, cmd: PlaybackCommand) => {
+    const audienceWin = venue?.audience;
+    if (!venue || !activeEngine || !cmd || !audienceWin || audienceWin.isDestroyed()) return;
+    const audience = event.sender === audienceWin.webContents;
+    const presenter = event.sender === venue.presenter?.webContents;
+    if (!audience && !presenter) return;
+    const live = latestPlaybackState?.live;
+    const report = ['stage-sample','stage-ready','stage-captured','stage-failed'].includes(cmd.type);
+    if (report && (!audience || cmd.epoch !== live?.epoch || cmd.instanceId !== live?.instanceId)) return;
+    if (['stage-protect','stage-clear-fault','restore-snapshot'].includes(cmd.type)) return;
+    if ((cmd.type === 'stage-send' || cmd.type === 'stage-return') && !presenter) return;
+    if (venue.blocked && !report && !['stage-black','stage-cancel-queue','media-failed','media-recovered'].includes(cmd.type)) return;
+    if (supplyWarning && !report && !['stage-black','stage-hold','stage-cancel-queue','media-failed','media-recovered'].includes(cmd.type)) return;
+    if (cmd.type === 'stage-black' || cmd.type === 'stage-hold') venue.muteAudience();
+    if (cmd.type === 'stage-black') venue.closeCheck();
+    if (cmd.type.startsWith('media-') && ((cmd.epoch !== undefined && cmd.epoch !== live?.epoch) ||
+        (cmd.instanceId !== undefined && cmd.instanceId !== live?.instanceId))) return;
+    if (cmd.type === 'stage-sample' || cmd.type === 'stage-captured' || cmd.type === 'stage-ready') {
+      if (cmd.mediaStates) liveRecoveryCoordinator.reportMediaStates(event.sender, cmd.mediaStates);
+    }
     if (cmd.type === 'media-ended' || cmd.type === 'media-failed' || cmd.type === 'media-recovered') {
       if (!audienceWin || audienceWin.isDestroyed() || event.sender !== audienceWin.webContents ||
         !cmd.mediaRunId || !Number.isInteger(cmd.pageTransitionKey)) return;
@@ -1038,10 +1072,24 @@ function registerIpcHandlers(): void {
         if (cmd.type === 'media-failed') playbackIssues.set(key, cmd);
         else playbackIssues.delete(key);
         notifyMediaIssues();
+        if (cmd.type === 'media-failed' && live && !venue.blocked) {
+          venue.muteAudience();
+          activeEngine.dispatch({type:'stage-failed', epoch:live.epoch, instanceId:live.instanceId, reason:'媒体未就绪，请核对后重试。'});
+        }
         if (cmd.runtimeInstanceId === 'main') return;
       }
     }
-    activeEngine?.dispatch(cmd);
+    activeEngine.dispatch(cmd);
+    if (cmd.type === 'stage-failed' && latestPlaybackState?.live?.retryable) {
+      stageWarning = latestPlaybackState.live.fault ?? '';
+      notifyMediaIssues();
+    }
+    if (cmd.type === 'stage-ready' && live?.pending && !latestPlaybackState?.live?.fault) {
+      stageWarning = '';
+      playbackIssues.clear();
+      notifyMediaIssues();
+    }
+    if ((cmd.type === 'stage-black' || cmd.type === 'stage-hold') && latestPlaybackState) venue.sync(latestPlaybackState);
   });
 
   ipcMain.on(
@@ -1051,7 +1099,9 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle('deckstage:set-pen-tool', async (_event, tool: 'none' | 'laser' | 'pen') => {
+  ipcMain.handle('deckstage:set-pen-tool', async (event, tool: 'none' | 'laser' | 'pen') => {
+    if (event.sender !== venue?.presenter?.webContents || venue.blocked ||
+        latestPlaybackState?.live?.mode !== 'live' || latestPlaybackState.live.pending) return;
     broadcastPenTool(tool);
   });
 }
@@ -1065,6 +1115,11 @@ async function bootstrap(): Promise<void> {
   );
 
   registerIpcHandlers();
+  rehearsal = registerRehearsal({
+    assetServer, appIcon, getPreloadPath, loadWindowContent, detectGpuHardwareCompositing,
+    studio: () => studioWin,
+    busy: () => !!(pendingStart || venue || activeEngine || stopping || standalone),
+  });
 
   // Check if launched inside an Offline Show Bundle directory (show/manifest.json next to exe)
   const offlineManifest = detectOfflineShowManifest();
@@ -1090,17 +1145,31 @@ async function bootstrap(): Promise<void> {
       const raw = await fsp.readFile(offlineManifest.manifestPath, 'utf8');
       const parsed = DeckProjectSchema.parse(JSON.parse(raw));
       isOfflineShowMode = true;
+      if (process.argv.includes('--rehearsal')) {
+        rehearsal.openOffline(parsed, offlineManifest.baseDir);
+        return;
+      }
       checkingStandalone = true;
       const result = await launchPresentationWindows(parsed, parsed.homeSceneId ?? parsed.mainOrder[0] ?? null,
-        undefined, undefined, undefined, offlineManifest.baseDir);
+        undefined, undefined, undefined, offlineManifest.baseDir, undefined, undefined,
+        new StandaloneRecovery(app.getPath('userData'), offlineManifest.manifestPath, raw, parsed));
       checkingStandalone = false;
       if (progress && !progress.isDestroyed()) progress.destroy();
       if (!result.ok) app.quit();
       return;
-    } catch (error) {
-      offlineError = '离线演示包无法放映，请重新复制整包或联系制作人。' + (error instanceof Error ? error.message : String(error));
-      isOfflineShowMode = false;
-      // 清单或媒体无法核实，回到编辑器。
+    } catch {
+      // 包可能在已接投影的单屏直接启动。公共错误只给无稿件信息的处理路径。
+      clearTimeout(waiting);
+      checkingStandalone = true;
+      await closeStandalone();
+      if (progress && !progress.isDestroyed()) progress.destroy();
+      await dialog.showMessageBox({
+        type: 'warning', title: '离线放映', message: '未能开始放映',
+        detail: '请核对字体确认和演示包的完整性，必要时重新复制整包。', buttons: ['关闭'],
+      });
+      checkingStandalone = false;
+      app.quit();
+      return;
     } finally {
       checkingStandalone = false;
       clearTimeout(waiting);
@@ -1114,11 +1183,11 @@ async function bootstrap(): Promise<void> {
     return;
   }
   app.on('second-instance', () => {
+    if (venue || rehearsal?.active() || pendingStart || stopping) return;
     if (studioWin?.isMinimized()) studioWin.restore();
     studioWin?.focus();
   });
   createStudioWindow();
-  if (progress && !progress.isDestroyed()) progress.destroy();
 }
 
 app.whenReady().then(() => {
@@ -1126,7 +1195,20 @@ app.whenReady().then(() => {
 });
 
 let isQuittingAfterLiveFlush = false;
+let lastWindowQuit: 'idle' | 'draining' | 'ready' = 'idle';
 app.on('before-quit', (event) => {
+  if (lastWindowQuit === 'ready') return;
+  // 用户再次请求退出时，不能越过本次现场写盘或媒体收尾。
+  if (lastWindowQuit === 'draining' || (stopping && !studioWin)) {
+    event.preventDefault();
+    return;
+  }
+  if (venue && !stopping && !isQuittingAfterLiveFlush) {
+    // 系统菜单发来的退出请求同样需要确认，取消不影响音视频或媒体巡检。
+    event.preventDefault();
+    venue.requestEnd();
+    return;
+  }
   cancelPendingStart();
   stopMediaWatch?.();
   if (checkingStandalone) {
@@ -1137,19 +1219,46 @@ app.on('before-quit', (event) => {
   if (liveRecoveryCoordinator.getActiveSessionId() !== null) {
     event.preventDefault();
     isQuittingAfterLiveFlush = true;
-    void liveRecoveryCoordinator.endSession().finally(() => {
+    void liveRecoveryCoordinator.endSession().finally(async () => {
+      await closeStandalone();
       app.quit();
     });
   }
 });
 
+async function quitAfterLastWindow({ closeSession = false } = {}) {
+  if (lastWindowQuit !== 'idle') return;
+  lastWindowQuit = 'draining';
+  // 普通关窗仍由这里结束会话。已走放映结束流程的调用方已经完成保存和清档。
+  if (closeSession) {
+    await liveRecoveryCoordinator.endSession().finally(() => closeStandalone())
+      .catch(error => console.error('退出时现场记录收尾异常', error));
+  }
+  try {
+    await assetServer?.stop({ appExit: true });
+  } catch (error) {
+    console.error('退出时媒体服务收尾异常', error);
+  }
+  lastWindowQuit = 'ready';
+  app.quit();
+}
+
 app.on('window-all-closed', () => {
+  if (lastWindowQuit !== 'idle' || isQuittingAfterLiveFlush || rehearsal?.active()) return;
+  if (stopping) {
+    // 现场还在写盘时，工作台也可能已确认退出。末窗事件不会重发，只接续这一次收尾。
+    if (isOfflineShowMode || studioWin || !allowStudioClose) return;
+    allowStudioClose = false;
+    const finish = () => {
+      if (!studioWin && !venue && !pendingStart && !stopping && !rehearsal?.active() &&
+          !isQuittingAfterLiveFlush && BrowserWindow.getAllWindows().length === 0) void quitAfterLastWindow();
+    };
+    void stopping.then(finish, finish);
+    return;
+  }
   if (checkingStandalone) {
     cancelPendingStart();
     return;
   }
-  void liveRecoveryCoordinator.endSession().finally(() => {
-    void assetServer?.stop();
-    app.quit();
-  });
+  void quitAfterLastWindow({ closeSession: true });
 });

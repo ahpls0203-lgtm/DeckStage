@@ -10,6 +10,7 @@ export async function isolated(dir, srgb, action, role = 'studio') {
   assert.equal(path.dirname(fs.realpathSync(dir)), run);
   assert.equal(fs.existsSync(path.join(dir,'profile')),false);
   let pid;
+  const windowEvents=()=>fs.readFileSync(path.join(dir,'windows-'+pid+'.jsonl'),'utf8').trim().split('\n').map(r=>JSON.parse(r));
   try {
     return await withApp(dir, async ui => {
       pid = ui.pid;
@@ -23,17 +24,30 @@ export async function isolated(dir, srgb, action, role = 'studio') {
       assert.equal(env.color,srgb ? 'srgb' : '');
       log('采样条件',{dir,pid,env});
       const result=await action(ui);
-      const windows=await ui.app.evaluate(({BrowserWindow,app})=>BrowserWindow.getAllWindows().map(w=>({
-        visible:w.isVisible(),focused:w.isFocused(),grid:w.getContentSize(),muted:app.commandLine.hasSwitch('mute-audio'),
+      // 截图后只同步取一次原生快照，返回纯文本，不把窗口对象或句柄带过进程边界。缺回执立刻失败。
+      const receipt=JSON.parse(await ui.app.evaluate(({BrowserWindow,app})=>JSON.stringify({
+        pid:process.pid,at:Date.now(),windows:BrowserWindow.getAllWindows().map(w=>{
+          if(w.isDestroyed())throw Error('取证时窗口已销毁');
+          return {id:w.id,visible:w.isVisible(),focused:w.isFocused(),
+            grid:w.getContentSize(),muted:app.commandLine.hasSwitch('mute-audio')};
+        }),
       })));
-      log('退出前窗口',{pid,windows});
+      log('退出前窗口',receipt);
+      const {windows}=receipt;
+      assert.equal(receipt.pid,pid);
+      const open=new Set();
+      for(const {event,id} of windowEvents()){
+        if(event==='create')open.add(id);
+        if(event==='closed')open.delete(id);
+      }
+      assert.deepEqual(windows.map(w=>w.id).sort(),[...open].sort(),'原生窗口与创建关闭记录不符');
       assert.ok(windows.every(w=>!w.visible && !w.focused && w.muted));
       return result;
     },role,srgb);
   } finally {
     if (pid) {
       assert.throws(() => process.kill(pid,0),{code:'ESRCH'});
-      const states=fs.readFileSync(path.join(dir,'windows-'+pid+'.jsonl'),'utf8').trim().split('\n').map(r=>JSON.parse(r));
+      const states=windowEvents();
       assert.ok(states.some(s=>s.event==='create') && states.some(s=>s.event==='loaded'));
       assert.ok(states.every(s=>s.event==='closed'||(s.visible===false && !s.focused && s.muted)));
       log('窗口隔离',{pid,count:states.length});

@@ -3,6 +3,8 @@ import React from 'react';
 interface StageErrorBoundaryProps {
   label?: string;
   resetKey?: string | number;
+  publicOutput?: boolean;
+  onStageFailure?: () => void;
   children: React.ReactNode;
 }
 
@@ -32,6 +34,10 @@ export class StageErrorBoundary extends React.Component<
     };
   }
 
+  componentDidCatch(): void {
+    this.props.onStageFailure?.();
+  }
+
   componentDidUpdate(prevProps: StageErrorBoundaryProps): void {
     if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
       this.setState({ hasError: false, message: '' });
@@ -41,6 +47,10 @@ export class StageErrorBoundary extends React.Component<
   override render(): React.ReactNode {
     if (!this.state.hasError) {
       return this.props.children;
+    }
+    // 观众端永远不输出标题、路径、异常文本或工作台操作。
+    if (this.props.publicOutput) {
+      return <div aria-hidden="true" style={{ position: 'absolute', inset: 0, background: '#000' }} />;
     }
     return (
       <div

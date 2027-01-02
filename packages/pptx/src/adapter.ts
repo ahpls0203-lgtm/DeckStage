@@ -270,16 +270,21 @@ export async function importPptxFile(options: ImportPptxOptions): Promise<Import
 
   onProgress?.('构建媒体字节区间索引…', 25);
   const assetManifest = await buildMediaAssetManifest(zipIndex, sourceId, revisionId);
-  const packageHash = await verifySourceBytes(filePath, assetManifest);
-
+  onProgress?.('核对原稿内容，准备页面与图像…', 45);
+  // 结构副本仅在内存中准备。两路都收尾后才可解析或注册，原流错误优先返回。
+  const [verified, prepared] = await Promise.allSettled([
+    verifySourceBytes(filePath, assetManifest),
+    buildSlimPptxBuffer(filePath),
+  ]);
+  if (verified.status === 'rejected') throw verified.reason;
+  if (prepared.status === 'rejected') throw prepared.reason;
+  const packageHash = verified.value;
+  const slim = prepared.value;
 
   const assetByPartPath = new Map<string, AssetEntry>();
   for (const entry of Object.values(assetManifest)) {
     assetByPartPath.set(normalizePartPath(entry.partPath).toLowerCase(), entry);
   }
-
-  onProgress?.('构建去视频瘦包（避免大视频进入内存）…', 45);
-  const slim = await buildSlimPptxBuffer(filePath);
 
   onProgress?.('解析母版、版式、图形与动画时间树…', 70);
   const pres = loadPresentation(slim.buffer) as unknown as {

@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
+import { workspaceAliases } from './scripts/workspace-aliases.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '../..');
@@ -25,14 +26,7 @@ export default defineConfig({
   define: {
     __DECKSTAGE_BUILD_STAMP__: JSON.stringify(buildStamp),
   },
-  resolve: {
-    alias: {
-      '@deckstage/project': path.resolve(rootDir, 'packages/project/src/index.ts'),
-      '@deckstage/playback': path.resolve(rootDir, 'packages/playback/src/index.ts'),
-      '@deckstage/pptx/runtime': path.resolve(rootDir, 'packages/pptx/src/runtime.ts'),
-      '@deckstage/ui': path.resolve(rootDir, 'packages/ui/src/index.ts'),
-    },
-  },
+  resolve: { alias: workspaceAliases },
   build: {
     outDir: path.resolve(__dirname, 'dist/renderer'),
     emptyOutDir: true,

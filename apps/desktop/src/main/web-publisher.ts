@@ -29,7 +29,10 @@ function startPage(data?:string, player?:string) {
     '#cover b{font:600 15px system-ui;letter-spacing:.08em;color:#c8d8ee;margin-bottom:28px}',
     '#start{display:flex;gap:12px;align-items:center;padding:17px 32px;border:0;border-radius:14px;background:#f6f9ff;color:#132543;font:600 19px system-ui;cursor:pointer;box-shadow:0 9px 36px #050b2055}',
     '#start:before{content:"";border:8px solid transparent;border-left:13px solid #306ce4;border-right:0}#start:hover{background:#d9eaff}#start:focus-visible{outline:3px solid #83b3ff;outline-offset:5px}',
-    '#hint{margin-top:24px;color:#aabdd8;font-size:14px}</style></head><body><main id="root"></main>',
+    '#hint{display:flex;flex-wrap:wrap;justify-content:center;gap:12px 20px;margin:30px 16px 0;color:#b3c3df;font-size:14px;line-height:1.5}',
+    '#hint span{display:inline-flex;align-items:center;gap:6px}#hint kbd{font:500 13px system-ui;color:#e9f0ff;background:#edf4ff0a;border:1px solid #8fb1ed40;border-radius:5px;padding:2px 6px}',
+    '@media(max-height:360px){#cover{align-content:start;overflow:auto;padding:12px 0}}',
+    '</style></head><body><main id="root"></main>',
     '<section id="cover"><img alt="" width="56" height="56" src="'+deckStageIcon+'" style="margin-bottom:14px"><b>DeckStage</b><button type="button" id="start" disabled>点击开始全屏放映</button>',
     '<div id="hint" role="status">正在加载，请确保放映文件完整并已解压。</div></section>',
     inline ? '<script>'+data+'</script>\n<script>'+player+'</script>' :

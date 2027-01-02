@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
@@ -12,13 +12,21 @@ import {
   Pencil,
   Play,
   RotateCcw,
-  Search,
+  Monitor,
+  MonitorOff,
+  MonitorCheck,
+  Snowflake,
+  Undo2,
+  TriangleAlert,
   X,
   XCircle,
 } from 'lucide-react';
 import { compilePopupChrome, computeFitLayout, type DeckProject, type Hotspot, type PopupGroup, type PopupItem } from '@deckstage/project';
 import type { PlaybackCommand, RuntimeGroupInstance, StagePlaybackState } from '@deckstage/playback';
-import { usePlaybackKeys } from './usePlaybackKeys.js';
+import { deckStageIconForTheme } from '../brand.js';
+import { PresenterOverview, PresenterThumbnail } from './PresenterOverview.js';
+import './presenter.css';
+import { stageControls, usePlaybackKeys } from './usePlaybackKeys.js';
 import { SlideRenderer } from './SlideRenderer.js';
 
 export interface PresenterViewProps {
@@ -26,6 +34,8 @@ export interface PresenterViewProps {
   state: StagePlaybackState;
   dispatch: (cmd: PlaybackCommand) => void;
   onExit: () => void;
+  onVerifyOutput?: () => void;
+  mediaWarning?: string;
   penTool: 'none' | 'laser' | 'pen';
   onChangePenTool: (tool: 'none' | 'laser' | 'pen') => void;
 }
@@ -70,7 +80,8 @@ function scheduleLabel(group: RuntimeGroupInstance, item: RuntimeItem, def: Popu
 }
 
 // 只刷新调度区。灰框预览、缩略图和观众端不参与倒计时刷新。
-function PresenterSchedule({ project, state, dispatch }: Pick<PresenterViewProps, 'project' | 'state' | 'dispatch'>) {
+function PresenterSchedule({ project, state, dispatch, onVerifyOutput, onRestart, hasPopup }:
+  Pick<PresenterViewProps, 'project' | 'state' | 'dispatch' | 'onVerifyOutput'> & { onRestart: () => void; hasPopup: boolean }) {
   const groups = state.activeGroups.filter(g => !g.closing);
   const running = groups.some(g => g.items.some(i => i.pageDueAt !== undefined || i.delayDueAt !== undefined));
   const [, tick] = React.useReducer((n: number) => n + 1, 0);
@@ -80,16 +91,16 @@ function PresenterSchedule({ project, state, dispatch }: Pick<PresenterViewProps
     return () => window.clearInterval(timer);
   }, [running]);
   const now = Date.now();
-  const hold = state.awaitingRecoveryResume;
+  const hold = !stageControls(state).canInteract;
   return <section className="ds-surface ds-presenter-schedule" aria-label="弹窗调度">
     <div className="ds-schedule-heading">
       <strong>弹窗调度 · {groups.length} 组</strong>
-      <button type="button" className="ds-btn" title="从当前主页面重开" disabled={hold}
-        onClick={() => dispatch({ type: 'restart-current-main' })}>
+      {!state.awaitingRecoveryResume && !state.live?.retryable && <button type="button" className="ds-btn"
+        title="从当前主页面重开" disabled={hold} onClick={onRestart}>
         <RotateCcw size={14} /> 重开本页
-      </button>
+      </button>}
     </div>
-    {!groups.length && <p>在预览或观众屏点击热区，查看各窗出场和翻页进度。</p>}
+    {!groups.length && <p>{hasPopup ? '点击热区后，可在这里查看出场和翻页进度。' : '本页没有可用的弹窗热区。'}</p>}
     {groups.map(g => {
       const def = project.popupGroups[g.groupId];
       const opened = g.items.filter(i => i.status === 'visible' || i.status === 'entering').length;
@@ -101,7 +112,7 @@ function PresenterSchedule({ project, state, dispatch }: Pick<PresenterViewProps
         <div className="ds-schedule-count tabular-nums">
           <span>第 {g.depth} 层</span><span>已开 {opened} / {g.items.length}</span><span>等待 {waiting}</span>
           {pinned && <b>外层固定 · 第 {pinned.index} 窗</b>}
-          {g.paused && !pinned && <b>{hold ? '恢复暂停' : '出场暂停'}</b>}
+          {g.paused && !pinned && <b>{state.awaitingRecoveryResume ? '恢复暂停' : '出场暂停'}</b>}
         </div>
         {g.items.map(it => {
           const item = def?.items.find(x => x.itemId === it.itemId);
@@ -109,8 +120,8 @@ function PresenterSchedule({ project, state, dispatch }: Pick<PresenterViewProps
           const title = item?.label || scene?.title || '弹窗';
           const pending = it.status === 'waiting' || it.status === 'ready-while-paused';
           return <div key={it.itemId} data-window={it.index} data-status={it.status} className="ds-schedule-window">
-            <span className="ds-item-pill" style={{ background: SERIES_COLORS[(it.index - 1) % SERIES_COLORS.length] }}>{it.index}</span>
-            <span className="ds-schedule-name" title={scene?.title}>{title}</span>
+            <span className="ds-item-pill" data-series={it.index} style={{ background: SERIES_COLORS[(it.index - 1) % SERIES_COLORS.length] }}>{it.index}</span>
+            <span className="ds-schedule-name" title={title}>{title}</span>
             <span className="tabular-nums">第 {it.activePageIndex + 1} / {it.pages.length} 页</span>
             <span className="ds-schedule-time tabular-nums" data-waiting={pending}>
               {scheduleLabel(g, it, item, now, hold)}
@@ -134,7 +145,35 @@ function PresenterSchedule({ project, state, dispatch }: Pick<PresenterViewProps
         </div>
       </article>;
     })}
+    {onVerifyOutput && <button type="button" className="ds-btn ds-btn-ghost ds-verify-output"
+      onClick={onVerifyOutput}><MonitorCheck size={16} />核对屏幕与声音</button>}
   </section>;
+}
+
+type ConfirmAction = 'end' | 'restart';
+
+export function PresenterConfirmation({ action, cancel, confirm }: {
+  action: ConfirmAction; cancel: () => void; confirm: () => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const ending = action === 'end';
+  useLayoutEffect(() => {
+    const el = dialog.current!;
+    el.showModal();
+    el.querySelector('button')?.focus({ preventScroll: true });
+    return () => el.close();
+  }, []);
+  return <dialog ref={dialog} className="ds-surface ds-presenter-confirm" aria-labelledby="ds-confirm-title"
+    aria-describedby="ds-confirm-message" onCancel={event => { event.preventDefault(); cancel(); }}>
+    <h2 id="ds-confirm-title">{ending ? '结束放映？' : '重开本页？'}</h2>
+    <p id="ds-confirm-message">{ending ? '将停止声音并关闭放映窗口。' : '将关闭本页弹窗，媒体、动画和计时从头开始。'}</p>
+    <div>
+      <button type="button" className="ds-btn ds-btn-primary" onClick={cancel}>取消</button>
+      <button type="button" className="ds-btn ds-btn-danger" onClick={confirm}>
+        {ending ? '确认结束' : '确认重开'}
+      </button>
+    </div>
+  </dialog>;
 }
 
 export const PresenterView: React.FC<PresenterViewProps> = ({
@@ -142,16 +181,46 @@ export const PresenterView: React.FC<PresenterViewProps> = ({
   state,
   dispatch,
   onExit,
+  onVerifyOutput,
+  mediaWarning,
   penTool,
   onChangePenTool,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [showOverview, setShowOverview] = useState(false);
-  usePlaybackKeys(state, dispatch, onExit, showOverview);
+  const [confirmation, setConfirmation] = useState<ConfirmAction>();
+  const requestEnd = () => setConfirmation('end');
+  const closeOverview = () => setShowOverview(false);
+  const cancel = () => setConfirmation(undefined);
+  usePlaybackKeys(state, dispatch, requestEnd, false, {
+    onDismiss: confirmation ? cancel : showOverview ? closeOverview : undefined,
+    modal: !!confirmation,
+  });
+  useEffect(() => {
+    window.addEventListener('deckstage-request-end', requestEnd);
+    return () => window.removeEventListener('deckstage-request-end', requestEnd);
+  }, []);
+  const { canNavigate, canInteract, canReturn, holdAction, blackAction, black } = stageControls(state);
+  const { live } = state;
+  const canRestart = !live?.pending && !live?.closingForNavigation &&
+    (live?.fault ? !!live.retryable : state.awaitingRecoveryResume || canInteract);
+  const resume = holdAction !== 'stage-hold' && (live?.mode !== 'live' || state.awaitingRecoveryResume);
+  const fault = live?.fault || mediaWarning;
+  const returnPage = live?.returnSceneId ? project.mainOrder.indexOf(live.returnSceneId) + 1 : 0;
+  const restart = () => setConfirmation('restart');
+  // 其他窗口已换页或已进入另一轮保护时，不能确认重开新现场。
+  useEffect(() => {
+    setConfirmation(action => action === 'restart' ? undefined : action);
+  }, [live?.epoch, state.currentMainSceneId]);
+  const confirm = () => {
+    if (confirmation === 'end') onExit();
+    else if (confirmation === 'restart' && canRestart) dispatch({ type: 'restart-current-main' });
+    cancel();
+  };
   const previewContainerRef = useRef<HTMLDivElement | null>(null);
   const [previewBox, setPreviewBox] = useState({ width: 560, height: 315 });
 
-  // Measure preview container responsively so 960px never clips
+  // 只以当前预览容器测量热区，窗口缩放不改变相对坐标。
   useEffect(() => {
     const el = previewContainerRef.current;
     if (!el) return;
@@ -165,15 +234,6 @@ export const PresenterView: React.FC<PresenterViewProps> = ({
     const ro = new ResizeObserver(recalc);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [showOverview]);
-
-  useEffect(() => {
-    if (!showOverview) return;
-    const close = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.isComposing) { e.preventDefault(); setShowOverview(false); }
-    };
-    window.addEventListener('keydown', close);
-    return () => window.removeEventListener('keydown', close);
   }, [showOverview]);
 
   const mainOrder = project.mainOrder;
@@ -232,295 +292,94 @@ export const PresenterView: React.FC<PresenterViewProps> = ({
     return boxes;
   }, [currentHotspots, project.popupGroups, project.scenes, state.activeGroups]);
 
-  const { mainScenesFiltered, popupOnlyScenesFiltered } = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    const mainSet = new Set(project.mainOrder);
-    const mains = project.mainOrder
-      .map((id) => project.scenes[id])
-      .filter((s) => Boolean(s) && (!q || s.title.toLowerCase().includes(q)));
-    const popups = Object.values(project.scenes).filter(
-      (s) => !mainSet.has(s.sceneId) && (!q || s.title.toLowerCase().includes(q))
-    );
-    return { mainScenesFiltered: mains, popupOnlyScenesFiltered: popups };
-  }, [project.scenes, project.mainOrder, searchQuery]);
-
   return (
-    <div
-      className="ds-canvas ds-presenter"
-      data-theme="dark"
-      style={{
-        display: 'grid',
-        gridTemplateRows: state.awaitingRecoveryResume ? '56px auto 1fr' : '56px 1fr',
-        width: '100vw',
-        height: '100vh',
-        overflow: 'hidden',
-      }}
-    >
-      {/* Presenter Top Control Bar (dim-room high-contrast >=40px buttons) */}
-      <header
-        className="ds-glass ds-presenter-header"
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          padding: '0 14px',
-          gap: 8,
-          borderTop: 'none',
-          borderLeft: 'none',
-          borderRight: 'none',
-          overflow: 'hidden',
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-          <span style={{ fontWeight: 600, fontSize: 15, whiteSpace: 'nowrap' }}>讲者控制台</span>
-          <span
-            className="tabular-nums"
-            style={{
-              fontSize: 14,
-              fontWeight: 600,
-              padding: '3px 10px',
-              borderRadius: 999,
-              background: 'var(--bg-elevated)',
-              border: '1px solid var(--border-hairline)',
-              color: 'var(--text-primary)',
-              whiteSpace: 'nowrap',
-            }}
-          >
-            {currentIdx >= 0 ? `${currentIdx + 1} / ${mainOrder.length}` : '0 / 0'}
-          </span>
-          {currentScene && (
-            <span
-              style={{
-                color: 'var(--text-secondary)',
-                fontSize: 13,
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
-              }}
-            >
-              {currentScene.title}
-            </span>
-          )}
+    <div className="ds-canvas ds-presenter" data-theme={project.theme}>
+      <header className="ds-glass ds-presenter-header">
+        <div className="ds-presenter-identity">
+          <img src={deckStageIconForTheme(project.theme)} alt="" width={26} height={26} />
+          <strong>放映控制</strong>
+          <b className="tabular-nums">{currentIdx >= 0 ? currentIdx + 1 : 0} / {mainOrder.length}</b>
+          <span title={currentScene?.title}>{currentScene?.title}</span>
         </div>
-
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-          <button
-            type="button"
-            className={`ds-btn ${state.showAudienceHotspotHints ? 'ds-btn-active' : ''}`}
-            style={{ height: 40, padding: '0 12px' }}
-            onClick={() => dispatch({ type: 'toggle-audience-hints' })}
-            title="在观众屏显隐热区呼吸点 (H)"
-          >
-            {state.showAudienceHotspotHints ? <Eye size={16} /> : <EyeOff size={16} />}
-            热区提示
+        {live?.returnSceneId && <button type="button" className="ds-btn ds-btn-primary ds-presenter-return"
+          disabled={!canReturn} data-stage-explicit="" onClick={event => {
+            if (event.detail <= 1 && canReturn) {
+              dispatch({ type: 'stage-return' });
+              closeOverview();
+            }
+          }}>
+          <Undo2 size={17} />返回原现场{returnPage > 0 && ' · 第 ' + returnPage + ' 页'}
+        </button>}
+        <div className="ds-presenter-tools">
+          <button type="button" className={`ds-btn ${state.showAudienceHotspotHints ? 'ds-btn-active' : ''}`}
+            disabled={!canInteract} onClick={() => dispatch({ type: 'toggle-audience-hints' })}
+            aria-label="热区提示" aria-pressed={state.showAudienceHotspotHints} title="在观众屏显隐热区呼吸点 (H)">
+            {state.showAudienceHotspotHints ? <Eye size={17} /> : <EyeOff size={17} />}热区提示
           </button>
-
-          <button title="激光笔"
-            type="button"
-            className={`ds-btn ${penTool === 'laser' ? 'ds-btn-active' : ''}`}
-            style={{ height: 40, padding: '0 12px' }}
-            onClick={() => onChangePenTool(penTool === 'laser' ? 'none' : 'laser')}
-          >
-            <Crosshair size={16} />
-            激光笔
+          <button type="button" className={`ds-btn ${penTool === 'laser' ? 'ds-btn-active' : ''}`}
+            disabled={!canInteract} onClick={() => onChangePenTool(penTool === 'laser' ? 'none' : 'laser')}
+            aria-label="激光笔" aria-pressed={penTool === 'laser'} title="激光笔">
+            <Crosshair size={17} />激光笔
           </button>
-
-          <button title="画笔"
-            type="button"
-            className={`ds-btn ${penTool === 'pen' ? 'ds-btn-active' : ''}`}
-            style={{ height: 40, padding: '0 12px' }}
-            onClick={() => onChangePenTool(penTool === 'pen' ? 'none' : 'pen')}
-          >
-            <Pencil size={16} />
-            画笔
+          <button type="button" className={`ds-btn ${penTool === 'pen' ? 'ds-btn-active' : ''}`}
+            disabled={!canInteract} onClick={() => onChangePenTool(penTool === 'pen' ? 'none' : 'pen')}
+            aria-label="画笔" aria-pressed={penTool === 'pen'} title="画笔">
+            <Pencil size={17} />画笔
           </button>
-
-          <button title="空间总览"
-            type="button"
-            className={`ds-btn ${showOverview ? 'ds-btn-active' : ''}`}
-            style={{ height: 40, padding: '0 12px' }}
-            onClick={() => setShowOverview((v) => !v)}
-          >
-            <LayoutGrid size={16} />
-            空间总览
+          <button type="button" className={`ds-btn ds-presenter-overview-toggle ${showOverview ? 'ds-btn-active' : ''}`}
+            onClick={() => setShowOverview(value => !value)} aria-expanded={showOverview}
+            aria-label="空间总览" title="空间总览">
+            <LayoutGrid size={17} />空间总览
           </button>
-
-          <button title="关闭全部"
-            type="button"
-            className="ds-btn ds-btn-danger"
-            style={{ height: 40, padding: '0 12px' }}
-            disabled={state.activeGroups.length === 0}
-            onClick={() => dispatch({ type: 'close-all' })}
-          >
-            <XCircle size={16} />
-            关闭全部
-          </button>
-
-          <button title="结束放映"
-            type="button"
-            className="ds-btn"
-            style={{ height: 40, padding: '0 12px' }}
-            onClick={onExit}
-          >
-            <X size={16} />
-            结束放映
+          <button type="button" className="ds-btn ds-btn-danger"
+            disabled={!canInteract || !state.activeGroups.some(group => !group.closing)}
+            onClick={() => dispatch({ type: 'close-all' })} aria-label="关闭全部" title="关闭全部">
+            <XCircle size={17} />关闭全部
           </button>
         </div>
+        <div className="ds-presenter-protection">
+          <button type="button" className={`ds-btn ${resume && !black ? 'ds-btn-primary' : ''}`}
+            disabled={!holdAction} data-stage-explicit={resume ? '' : undefined}
+            title={black ? '请先撤黑' : state.awaitingRecoveryResume ? '核对后继续放映' : resume ? '继续放映 (F)' : '定格画面并静音 (F)'}
+            onClick={event => { if (event.detail <= 1 && holdAction) dispatch({ type: holdAction }); }}>
+            {resume ? <Play size={17} /> : <Snowflake size={17} />}{resume ? '继续' : '定格'}
+          </button>
+          <button type="button" className={`ds-btn ${black ? 'ds-btn-active' : ''}`}
+            disabled={!blackAction} data-stage-explicit={black ? '' : undefined}
+            title={black ? '撤黑后保持定格 (B)' : '黑屏并静音 (B)'}
+            onClick={event => { if (event.detail <= 1 && blackAction) dispatch({ type: blackAction }); }}>
+            {black ? <Monitor size={17} /> : <MonitorOff size={17} />}{black ? '撤黑' : '黑屏'}
+          </button>
+        </div>
+        <button type="button" className="ds-btn ds-btn-ghost ds-presenter-end"
+          onClick={requestEnd} title="结束放映" aria-label="结束放映">
+          <X size={17} />结束放映
+        </button>
       </header>
-
-      {state.awaitingRecoveryResume && (
-        <div
-          data-testid="presenter-recovery-banner"
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 12,
-            padding: '10px 16px',
-            background: 'rgba(59, 130, 246, 0.16)',
-            borderBottom: '1px solid rgba(59, 130, 246, 0.38)',
-          }}
-        >
-          <div style={{ fontSize: 13, fontWeight: 600, color: '#E2E8F0' }}>
-            {state.recoveryMediaMode === 'fallback-start'
-              ? '旧快照未记录媒体时码，已从该页媒体起点恢复并安全暂停，点击「继续」恢复播放'
-              : state.recoveryMediaMode === 'exact'
-                ? '已恢复到保存的放映位置与媒体时码，当前处于安全暂停状态，点击「继续」恢复播放'
-                : '已恢复到保存的放映位置，当前处于安全暂停状态（观众端音视频与定时出场均已暂停），点击「继续」恢复播放'}
-          </div>
-          <button
-            type="button"
-            className="ds-btn ds-btn-primary"
-            style={{ height: 40, padding: '0 18px', fontWeight: 600, flexShrink: 0 }}
-            onClick={() => dispatch({ type: 'resume-from-recovery' })}
-          >
-            <Play size={16} /> 继续
-          </button>
-        </div>
-      )}
-
-      {/* Main Presenter Body */}
-      {showOverview ? (
-        <div style={{ padding: 20, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 18 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <div style={{ position: 'relative', flex: 1, maxWidth: 380 }}>
-              <Search
-                size={15}
-                style={{
-                  position: 'absolute',
-                  left: 10,
-                  top: '50%',
-                  transform: 'translateY(-50%)',
-                  color: 'var(--text-tertiary)',
-                }}
-              />
-              <input
-                className="ds-input"
-                style={{ width: '100%', height: 40, paddingLeft: 34 }}
-                placeholder="按标题搜索主流程页面…"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-              />
-            </div>
-            <span style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
-              点击主流程页面立即跳转（纯弹窗素材页仅作参考，不破坏主流程顺序）
-            </span>
-          </div>
-
+      {(fault || state.awaitingRecoveryResume) && (
+        <section className="ds-presenter-notice" data-fault={!!fault}
+          role={fault ? 'alert' : 'status'} data-testid={fault ? 'presenter-fault' : 'presenter-recovery-banner'}>
           <div>
-            <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 10 }}>
-              主流程页面（{mainScenesFiltered.length}）
-            </div>
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fill, minmax(210px, 1fr))',
-                gap: 14,
-              }}
-            >
-              {mainScenesFiltered.map((scene) => {
-                const isCurrent = scene.sceneId === state.currentMainSceneId;
-                return (
-                  <button
-                    key={scene.sceneId}
-                    type="button"
-                    className="ds-surface"
-                    onClick={() => {
-                      dispatch({ type: 'nav-goto', sceneId: scene.sceneId });
-                      setShowOverview(false);
-                    }}
-                    style={{
-                      padding: 10,
-                      borderRadius: 12,
-                      textAlign: 'left',
-                      cursor: 'pointer',
-                      borderColor: isCurrent ? 'var(--accent-primary)' : undefined,
-                    }}
-                  >
-                    <div style={{ borderRadius: 6, overflow: 'hidden', background: '#000' }}>
-                      <SlideRenderer scene={scene} sharedCss={project.sourceStyles?.[scene.sourceId]} width={190} height={107} mode="thumbnail" />
-                    </div>
-                    <div
-                      style={{
-                        marginTop: 8,
-                        fontSize: 13,
-                        fontWeight: 600,
-                        color: 'var(--text-primary)',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      <span className="tabular-nums" style={{ color: 'var(--accent-primary)', marginRight: 6 }}>
-                        {String(mainOrder.indexOf(scene.sceneId) + 1).padStart(2, '0')}
-                      </span>
-                      {scene.title}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
+            {fault ? <><strong data-testid={mediaWarning ? "live-media-warning" : undefined}><TriangleAlert size={16} />{fault}</strong>
+              {mediaWarning && mediaWarning !== fault && <p>{mediaWarning}</p>}</> :
+              <><strong>已恢复第 {currentIdx + 1} 页，等待确认</strong>
+                <p>{state.recoveryMediaMode === 'fallback-start' ? '旧记录缺少媒体时码，本页媒体将从头播放。' :
+                  state.recoveryMediaMode === 'exact' ? '已定位到保存的媒体时码。' : '请核对画面和声音。'}
+                  {black ? '请先撤黑，再点「继续」。' : '核对后点「继续」放映。'}</p></>}
           </div>
-
-          {popupOnlyScenesFiltered.length > 0 && (
-            <div>
-              <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-tertiary)', marginBottom: 10 }}>
-                弹窗素材页（{popupOnlyScenesFiltered.length} · 请在对应主页面通过热区触发）
-              </div>
-              <div
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fill, minmax(180px, 1fr))',
-                  gap: 12,
-                }}
-              >
-                {popupOnlyScenesFiltered.map((scene) => (
-                  <div
-                    key={scene.sceneId}
-                    className="ds-elevated"
-                    style={{ padding: 8, borderRadius: 10, opacity: 0.78 }}
-                  >
-                    <div style={{ borderRadius: 6, overflow: 'hidden', background: '#000' }}>
-                      <SlideRenderer scene={scene} sharedCss={project.sourceStyles?.[scene.sourceId]} width={164} height={92} mode="thumbnail" />
-                    </div>
-                    <div
-                      style={{
-                        marginTop: 6,
-                        fontSize: 12,
-                        color: 'var(--text-secondary)',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      {scene.title}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-        </div>
+          <div>
+            {live?.retryable && <button type="button" className="ds-btn ds-btn-primary"
+              disabled={!!live.pending} onClick={() => dispatch({ type: 'stage-retry' })}>重试</button>}
+            {live?.fault && !live.retryable && onVerifyOutput && <button type="button" className="ds-btn ds-btn-primary"
+              onClick={onVerifyOutput}>核对设备</button>}
+            {(live?.retryable || state.awaitingRecoveryResume) && <button type="button" className="ds-btn"
+              disabled={!canRestart} onClick={restart}>重开本页</button>}
+          </div>
+        </section>
+      )}
+      {showOverview ? (
+        <PresenterOverview project={project} state={state} dispatch={dispatch}
+          query={searchQuery} setQuery={setSearchQuery} onClose={closeOverview} />
       ) : (
         <div className="ds-presenter-body"
           style={{
@@ -531,7 +390,7 @@ export const PresenterView: React.FC<PresenterViewProps> = ({
             overflow: 'hidden',
           }}
         >
-          {/* Left: Responsive Current Slide Preview + Aligned Translucent Gray Popup Zones + Clickable Hotspots */}
+          {/* 主页面预览和按原始比例对齐的热区。 */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12, minHeight: 0, minWidth: 0 }}>
             <div
               className="ds-surface"
@@ -547,14 +406,15 @@ export const PresenterView: React.FC<PresenterViewProps> = ({
               }}
             >
               <div className="ds-presenter-nav" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  当前观众页（灰框 = 弹窗位置，蓝框 = 可点热区）
+                <span title="灰框为弹窗位置，蓝框为热区" style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {black ? '撤黑后预览' : '当前观众页'}<span className="ds-presenter-legend">（灰框为弹窗，蓝框为热区）</span>
                 </span>
                 <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
                   <button
                     type="button"
                     className="ds-btn"
                     style={{ height: 40, padding: '0 12px' }}
+                    disabled={!canInteract}
                     onClick={() => dispatch({ type: 'nav-home' })}
                   >
                     <Home size={15} /> 首页
@@ -563,7 +423,7 @@ export const PresenterView: React.FC<PresenterViewProps> = ({
                     type="button"
                     className="ds-btn"
                     style={{ height: 40, padding: '0 12px' }}
-                    disabled={currentIdx <= 0}
+                    disabled={!canNavigate || currentIdx <= 0}
                     onClick={() => dispatch({ type: 'nav-prev' })}
                   >
                     <ChevronLeft size={16} /> 上一页
@@ -572,7 +432,7 @@ export const PresenterView: React.FC<PresenterViewProps> = ({
                     type="button"
                     className="ds-btn ds-btn-primary"
                     style={{ height: 40, padding: '0 14px' }}
-                    disabled={currentIdx < 0 || currentIdx >= mainOrder.length - 1}
+                    disabled={!canNavigate || currentIdx < 0 || currentIdx >= mainOrder.length - 1}
                     onClick={() => dispatch({ type: 'nav-next' })}
                   >
                     下一页 <ChevronRight size={16} />
@@ -610,7 +470,7 @@ export const PresenterView: React.FC<PresenterViewProps> = ({
                       mode="thumbnail"
                     />
 
-                    {/* Translucent gray boxes aligned strictly to contentRect & synced to popup shape */}
+                    {/* 弹窗灰框与实际外形保持一致。 */}
                     {previewPopupBoxes.map((box) => {
                       const chrome = compilePopupChrome(
                         box.item,
@@ -635,44 +495,27 @@ export const PresenterView: React.FC<PresenterViewProps> = ({
                             ? 'rgba(59, 130, 246, 0.22)'
                             : 'rgba(148, 163, 184, 0.26)',
                           pointerEvents: 'none',
+                          boxShadow: 'inset 0 0 0 1px rgba(5,5,7,.45)',
+                          overflow: 'hidden',
                           padding: 6,
                           display: 'flex',
                           alignItems: 'flex-start',
-                          gap: 6,
+                          gap: 4,
                         }}
                       >
-                        <span
-                          className="ds-item-pill"
-                          style={{
-                            background: SERIES_COLORS[(box.index - 1) % SERIES_COLORS.length],
-                            fontSize: 11,
-                            height: 20,
-                            minWidth: 20,
-                          }}
-                        >
+                        <span className="ds-item-pill" data-series={box.index}
+                          style={{ background: SERIES_COLORS[(box.index - 1) % SERIES_COLORS.length] }}>
                           {box.index}
                         </span>
-                        <span
-                          style={{
-                            fontSize: 11,
-                            color: '#FFF',
-                            textShadow: '0 1px 3px rgba(0,0,0,0.85)',
-                            fontWeight: 600,
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
-                          }}
-                        >
-                          {box.label}
-                        </span>
+                        <span className="ds-preview-label">{box.label}</span>
                       </div>
                       );
                     })}
 
-                    {/* Clickable hotspot trigger markers */}
                     {currentHotspots.map((hs: Hotspot) => (
                       <button
                         key={hs.hotspotId}
+                        disabled={!canInteract}
                         type="button"
                         onClick={() =>
                           dispatch({
@@ -682,6 +525,7 @@ export const PresenterView: React.FC<PresenterViewProps> = ({
                           })
                         }
                         title={hs.label || '点击触发热区'}
+                        aria-label={hs.label || (hs.action.type === 'popup-group' && project.popupGroups[hs.action.groupId]?.name) || '点击触发热区'}
                         style={{
                           position: 'absolute',
                           left: `${hs.rect.x * 100}%`,
@@ -691,7 +535,7 @@ export const PresenterView: React.FC<PresenterViewProps> = ({
                           border: '2px solid #3B82F6',
                           background: 'rgba(59, 130, 246, 0.18)',
                           borderRadius: 6,
-                          cursor: 'pointer',
+                          cursor: canInteract ? 'pointer' : 'not-allowed',
                         }}
                       />
                     ))}
@@ -701,30 +545,28 @@ export const PresenterView: React.FC<PresenterViewProps> = ({
             </div>
           </div>
 
-          {/* Right: Next Main Slide + Active Popup Groups Schedule & Dim-Room Controls */}
+          {/* 下一页及各弹窗出场、内页翻页计时。 */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12, minHeight: 0, minWidth: 0 }}>
             <div className="ds-surface ds-presenter-next" style={{ borderRadius: 14, padding: 14 }}>
               <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 8 }}>
-                下一主页面
+                下一主页面{nextScene && <span className="ds-next-number"> · 第 {currentIdx + 2} 页</span>}
               </div>
               {nextScene ? (
                 <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
-                  <div style={{ borderRadius: 6, overflow: 'hidden', background: '#000', flexShrink: 0 }}>
-                    <SlideRenderer scene={nextScene} sharedCss={project.sourceStyles?.[nextScene.sourceId]} width={160} height={90} mode="thumbnail" />
-                  </div>
-                  <div style={{ fontSize: 14, fontWeight: 600, minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                    {nextScene.title}
-                  </div>
+                  <PresenterThumbnail scene={nextScene} project={project} />
+                  <div className="ds-next-title" title={nextScene.title}>{nextScene.title}</div>
                 </div>
               ) : (
                 <div style={{ fontSize: 13, color: 'var(--text-tertiary)' }}>已到达主流程末页</div>
               )}
             </div>
 
-            <PresenterSchedule project={project} state={state} dispatch={dispatch} />
+            <PresenterSchedule project={project} state={state} dispatch={dispatch}
+              onRestart={restart} hasPopup={previewPopupBoxes.length > 0} onVerifyOutput={onVerifyOutput} />
           </div>
         </div>
       )}
+      {confirmation && <PresenterConfirmation key={confirmation} action={confirmation} cancel={cancel} confirm={confirm} />}
     </div>
   );
 };

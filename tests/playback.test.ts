@@ -154,6 +154,8 @@ describe('@deckstage/playback', () => {
     expect(taken).toMatchObject({activePageIndex:1,pageManualTakeover:true,pagePinned:false});
     expect(other.activePageIndex).toBe(2);
     expect(manual).toMatchObject({activePageIndex:1,pageManualTakeover:false,pagePinned:false});
+    click('i3','circle',1);
+    expect(group().items[2]).toMatchObject({activePageIndex:1,pagePinned:false,mediaRunId:manual.mediaRunId});
     click('i1','circle',1);
     expect(group().items[0]).toMatchObject({activePageIndex:1,pageManualTakeover:false,pagePinned:false,
       pageRemainingMs:1200,pageTransitionKey:taken.pageTransitionKey,mediaRunId:taken.mediaRunId});
@@ -723,6 +725,12 @@ describe('@deckstage/playback', () => {
     expect(restored.activeGroups[1].hostInstanceId).toBe(`${parentId}:i1`);
     expect(restored.activeGroups[0].depth).toBe(1);
     expect(restored.activeGroups[1].depth).toBe(2);
+
+    // 恢复核准前，即使直接派发关闭命令也不能破坏父子现场。
+    engine2.dispatch({ type: 'close-group', runtimeInstanceId: parentId });
+    vi.advanceTimersByTime(400);
+    expect(engine2.getState().activeGroups).toEqual(restored.activeGroups);
+    engine2.dispatch({ type: 'resume-from-recovery' });
 
     // Closing parent group MUST cascade and close child group with zero orphans
     engine2.dispatch({ type: 'close-group', runtimeInstanceId: parentId });

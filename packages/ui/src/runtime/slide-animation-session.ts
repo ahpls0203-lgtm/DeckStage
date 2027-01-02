@@ -1,4 +1,5 @@
 import { evaluate, filterStyle, layoutText, stepEnd } from '@deckstage/pptx/runtime';
+import type { AnimationRecoveryState } from '@deckstage/project';
 import type { MediaPlayback } from './media-playback.js';
 
 export interface SlideTimingStep {
@@ -74,7 +75,7 @@ export class SlideAnimationSession {
 
   private step = 0;
   private stepStart: number | null = null;
-  private lastMainMediaAt = 0;
+  private lastMainMediaAt: number | null = null;
   private triggers: Array<{ index: number; step: number; start: number | null }> = [];
   private raf = 0;
   private paused = false;
@@ -86,7 +87,12 @@ export class SlideAnimationSession {
     timing: SlideTimingData,
     width: number,
     height: number,
-    options?: { loopAuto?: boolean; paused?: boolean; mediaBySpid?: ReadonlyMap<string, MediaPlayback> }
+    options?: {
+      loopAuto?: boolean;
+      paused?: boolean;
+      mediaBySpid?: ReadonlyMap<string, MediaPlayback>;
+      restored?: AnimationRecoveryState;
+    }
   ) {
     this.section = section;
     this.mediaBySpid = options?.mediaBySpid ?? new Map();
@@ -106,12 +112,12 @@ export class SlideAnimationSession {
     this.collectTargets();
     this.collectMediaControlledSpids();
 
-    // Apply frame 0 synchronously so delayed & onClick objects start hidden immediately
-    this.renderAt(performance.now(), true);
-
-    if (!this.paused) {
-      this.startAutoChainIfReady(performance.now());
-    }
+    const now = performance.now();
+    if (this.paused) this.pausedAt = now;
+    if (options?.restored) this.restore(options.restored, now);
+    // 重画只求值，不提交命令、不跨过步骤。暂停前尚未执行的动作留到继续后的第一帧。
+    this.applyStates(this.evaluateAt(now).states);
+    if (!this.paused) this.resumeClock(now);
   }
 
   /** Returns true if this slide's timing tree explicitly commands a given shape's media element. */
@@ -363,12 +369,11 @@ export class SlideAnimationSession {
     }
   }
 
-  private runCommands(commands: Array<{ b: Record<string, unknown>; tag: string }>, silent: boolean): void {
+  private runCommands(commands: Array<{ b: Record<string, unknown>; tag: string }>): void {
     for (const { b, tag } of commands) {
       const id = `${tag}|${b.begin ?? 0}|${b.spid ?? ''}|${b.cmd ?? b.type ?? ''}`;
       if (this.doneCommands.has(id)) continue;
       this.doneCommands.add(id);
-      if (silent) continue;
 
       const spid = b.spid ? String(b.spid) : '';
       const media = this.mediaBySpid.get(spid);
@@ -383,7 +388,7 @@ export class SlideAnimationSession {
     }
   }
 
-  private renderAt(now: number, silent = false): boolean {
+  private evaluateAt(now: number) {
     const pos = {
       step: this.step,
       t: this.stepStart !== null ? now - this.stepStart : undefined,
@@ -393,7 +398,7 @@ export class SlideAnimationSession {
         t: tr.start !== null ? now - tr.start : undefined,
       })),
     };
-    const res = evaluate(
+    return evaluate(
       this.timing,
       pos,
       (k: string) => this.geo(k),
@@ -401,8 +406,12 @@ export class SlideAnimationSession {
       (k: string) => this.counts.get(k) || 0,
       { aspect: this.W / this.H }
     );
+  }
+
+  private renderAt(now: number): boolean {
+    const res = this.evaluateAt(now);
     this.applyStates(res.states);
-    this.runCommands(res.commands, silent);
+    this.runCommands(res.commands);
 
     let running = res.running;
     const main = this.timing.main ?? [];
@@ -429,7 +438,7 @@ export class SlideAnimationSession {
           { aspect: this.W / this.H }
         );
         this.applyStates(doneRes.states);
-        this.runCommands(doneRes.commands, silent);
+        this.runCommands(doneRes.commands);
         this.startAutoChainIfReady(now);
         running = running || this.stepStart !== null;
       } else {
@@ -459,7 +468,7 @@ export class SlideAnimationSession {
     if (nextStep && nextStep.auto) {
       // RAF 帧时间可早于本帧实际执行的媒体命令，后继延迟不能提前起算。
       const delay = nextStep.delay ?? 0;
-      this.stepStart = (delay > 0 ? Math.max(now, this.lastMainMediaAt) : now) + delay;
+      this.stepStart = (delay > 0 ? Math.max(now, this.lastMainMediaAt ?? now) : now) + delay;
       this.ensureLoop();
     } else if (!nextStep && this.loopAuto && main.length > 0 && main.every((s) => s.auto)) {
       // Loop auto-only animation sequence from step 0 when playEndMode === 'loop'
@@ -471,16 +480,11 @@ export class SlideAnimationSession {
   }
 
   private ensureLoop(): void {
-    if (this.destroyed || this.paused) return;
-    cancelAnimationFrame(this.raf);
-    const tick = (now: number) => {
-      if (this.destroyed || this.paused) return;
-      const running = this.renderAt(now, false);
-      if (running) {
-        this.raf = requestAnimationFrame(tick);
-      }
-    };
-    this.raf = requestAnimationFrame(tick);
+    if (this.destroyed || this.paused || this.raf) return;
+    this.raf = requestAnimationFrame(now => {
+      this.raf = 0;
+      if (!this.destroyed && !this.paused && this.renderAt(now)) this.ensureLoop();
+    });
   }
 
   // 由内向外匹配原稿点击。组内子图元有自己的触发时，不得被外层组抢走。
@@ -509,7 +513,7 @@ export class SlideAnimationSession {
       this.step++;
       this.stepStart = null;
       // evaluate 已将前面的主步骤按完成态计算，独立交互仍须使用真实时钟。
-      this.renderAt(now, false);
+      this.renderAt(now);
       return true;
     }
     if (this.step < main.length) {
@@ -543,23 +547,61 @@ export class SlideAnimationSession {
     this.ensureLoop();
   }
 
-  setPaused(paused: boolean): void {
-    if (this.paused === paused) return;
-    const now = performance.now();
+  snapshot(now = performance.now()): AnimationRecoveryState {
+    const at = this.paused ? this.pausedAt : now;
+    return {
+      step: this.step,
+      elapsedMs: this.stepStart === null ? null : at - this.stepStart,
+      lastMainMediaAgoMs: this.lastMainMediaAt === null ? null : at - this.lastMainMediaAt,
+      doneCommands: [...this.doneCommands],
+      triggers: this.triggers.map(({ index, step, start }) => ({
+        index, step, elapsedMs: start === null ? null : at - start,
+      })),
+    };
+  }
+
+  private restore(saved: AnimationRecoveryState, now: number): void {
+    const start = (step: number, elapsed: number | null, count: number) => {
+      if (!Number.isInteger(step) || step < 0 || step > count ||
+          (elapsed !== null && (!Number.isFinite(elapsed) || step === count))) {
+        throw Error('动画步骤与原稿不符');
+      }
+      return elapsed === null ? null : now - elapsed;
+    };
+    this.step = saved.step;
+    this.stepStart = start(saved.step, saved.elapsedMs, this.timing.main?.length ?? 0);
+    this.lastMainMediaAt = saved.lastMainMediaAgoMs === null ? null : now - saved.lastMainMediaAgoMs;
+    for (const id of saved.doneCommands) this.doneCommands.add(id);
+    const seen = new Set<number>();
+    this.triggers = saved.triggers.map(({ index, step, elapsedMs }) => {
+      const branch = this.timing.triggers?.[index];
+      if (!branch || seen.has(index)) throw Error('动画分支与原稿不符');
+      seen.add(index);
+      return { index, step, start: start(step, elapsedMs, branch.steps.length) };
+    });
+  }
+
+  private resumeClock(now: number): void {
+    if (this.stepStart === null) this.startAutoChainIfReady(now);
+    if (this.stepStart !== null || this.triggers.some(tr => tr.start !== null)) this.ensureLoop();
+  }
+
+  setPaused(paused: boolean, now = performance.now()): void {
+    if (this.destroyed || this.paused === paused) return;
+    this.paused = paused;
     if (paused) {
-      this.paused = true;
       this.pausedAt = now;
       cancelAnimationFrame(this.raf);
-    } else {
-      const delta = this.pausedAt > 0 ? now - this.pausedAt : 0;
-      this.paused = false;
-      if (this.stepStart !== null) this.stepStart += delta;
-      for (const tr of this.triggers) {
-        if (tr.start !== null) tr.start += delta;
-      }
-      if (this.stepStart === null) this.startAutoChainIfReady(now);
-      if (this.stepStart !== null || this.triggers.some(tr => tr.start !== null)) this.ensureLoop();
+      this.raf = 0;
+      return;
     }
+    const delta = now - this.pausedAt;
+    if (this.stepStart !== null) this.stepStart += delta;
+    if (this.lastMainMediaAt !== null) this.lastMainMediaAt += delta;
+    for (const tr of this.triggers) {
+      if (tr.start !== null) tr.start += delta;
+    }
+    this.resumeClock(now);
   }
 
   destroy(): void {

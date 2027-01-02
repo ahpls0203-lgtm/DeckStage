@@ -298,26 +298,36 @@ export function tryGenerate1080pMp4Buffer(tmpDir) {
 }
 
 /**
- * Create a sparse >4 GiB ZIP64 PPTX (50 x 100 MiB STORE media entries = 5.0+ GiB logical size)
- * with negligible real disk usage on APFS/NTFS, readable by yauzl + importPptxFile + LocalAssetServer.
+ * 创建稀疏 ZIP64 样稿。默认 50 个 STORE 条目各 100 MiB，逻辑总量超过 4 GiB。
+ * APFS 和 NTFS 上只写头、尾标及目录，供真实导入和 Range 测试使用。
  */
 export function createOver4GiBZip64Pptx(
   outPath,
   { prefix = 'Over4GiB', slideCount = 50, chunkSizeBytes = 100 * 1024 * 1024 } = {}
 ) {
+  // 每项稀疏区读作等长零串。只分块计算一次前缀，再按实际写入的尾标续算。
+  const tagSize = 32;
+  const zeros = Buffer.alloc(1024 * 1024);
+  let prefixCrc = 0;
+  for (let left = chunkSizeBytes - tagSize; left > 0; left -= zeros.length) {
+    prefixCrc = zlib.crc32(zeros.subarray(0, left), prefixCrc);
+  }
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
   const fh = fs.openSync(outPath, 'w');
   const centralParts = [];
   let offset = 0n;
 
-  function writeSparseEntry(name, size, tailTag) {
+  function writeSparseEntry(name, tailTag) {
+    const size = chunkSizeBytes;
+    const tagBuf = Buffer.from(tailTag.padEnd(tagSize, ' '), 'utf8').subarray(0, tagSize);
+    const crc = zlib.crc32(tagBuf, prefixCrc);
     const nameBuf = Buffer.from(name, 'utf8');
     const localHeader = Buffer.alloc(30);
     localHeader.writeUInt32LE(0x04034b50, 0);
     localHeader.writeUInt16LE(45, 4);
     localHeader.writeUInt16LE(0, 6);
     localHeader.writeUInt16LE(0, 8); // STORE
-    localHeader.writeUInt32LE(0, 14);
+    localHeader.writeUInt32LE(crc, 14);
     localHeader.writeUInt32LE(size, 18);
     localHeader.writeUInt32LE(size, 22);
     localHeader.writeUInt16LE(nameBuf.length, 26);
@@ -327,8 +337,7 @@ export function createOver4GiBZip64Pptx(
     fs.writeSync(fh, nameBuf, 0, nameBuf.length, Number(offset) + localHeader.length);
 
     const dataStart = Number(offset) + localHeader.length + nameBuf.length;
-    const tagBuf = Buffer.from(tailTag.padEnd(32, ' '), 'utf8');
-    fs.writeSync(fh, tagBuf, 0, 32, dataStart + size - 32);
+    fs.writeSync(fh, tagBuf, 0, tagSize, dataStart + size - tagSize);
 
     const needZip64Offset = offset >= 0xffffffffn;
     const extraBuf = needZip64Offset ? Buffer.alloc(12) : Buffer.alloc(0);
@@ -344,7 +353,7 @@ export function createOver4GiBZip64Pptx(
     cdHeader.writeUInt16LE(45, 6);
     cdHeader.writeUInt16LE(0, 8);
     cdHeader.writeUInt16LE(0, 10);
-    cdHeader.writeUInt32LE(0, 16);
+    cdHeader.writeUInt32LE(crc, 16);
     cdHeader.writeUInt32LE(size, 20);
     cdHeader.writeUInt32LE(size, 24);
     cdHeader.writeUInt16LE(nameBuf.length, 28);
@@ -404,7 +413,7 @@ export function createOver4GiBZip64Pptx(
 
     for (let i = 1; i <= slideCount; i++) {
       const idxStr = String(i).padStart(3, '0');
-      writeSparseEntry(`ppt/media/media${idxStr}.mp4`, chunkSizeBytes, `${prefix}-MEDIA-${idxStr}`);
+      writeSparseEntry(`ppt/media/media${idxStr}.mp4`, `${prefix}-MEDIA-${idxStr}`);
       totalEntries++;
 
       slideOverrides.push(

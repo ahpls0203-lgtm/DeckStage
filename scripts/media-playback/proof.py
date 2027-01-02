@@ -132,6 +132,10 @@ def image(folder,v,poster,report):
         require(n in range(90) and round(f['media']*1e6)==round(n*1e6/30),'非源帧提交')
         submits.append([f['i'],f['ms'],f['sample'],n,f.get('pts'),f['count']])
     report.update(submits=submits,ptsDisagreement=[j for j,s in enumerate(submits) if s[4]!=round(s[3]*1e6/30)])
+    # 保留首个冲突前后各路的原始提交和显示时标，仍按每个冲突逐条阻断。
+    if report['ptsDisagreement']:
+        j = report['ptsDisagreement'][0]
+        report['firstConflict'] = v['frames'][max(0, j-6):j+7]
     return decoded
 
 def collect(folder,cal=None):

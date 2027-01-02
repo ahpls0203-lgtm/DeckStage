@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DeckStage Real-Package GUI & Video Stress Suite (v1.6.6)
+ * DeckStage Real-Package GUI & Video Stress Suite
  *
  * Distinct from `pnpm test:stress` (node-synthetic-import-only).
  * Supports `--exe <path>` / `DECKSTAGE_EXECUTABLE` for Windows 11 or macOS packaged binaries,
@@ -204,7 +204,7 @@ async function run() {
   fs.mkdirSync(isolatedProfile, { recursive: true });
 
   const report = {
-    version: '1.6.6',
+    version: opts.exe ? null : JSON.parse(fs.readFileSync(path.join(repoRoot, 'apps/desktop/package.json'), 'utf8')).version,
     benchmarkKind: 'real-package-gui-and-video-stress',
     startedAt: new Date().toISOString(),
     range4GiBCheck: null,
@@ -269,6 +269,7 @@ async function run() {
     ticket = storage.begin(isolatedProfile);
     app = await playwright._electron.launch(launchOpts);
     storage.started(ticket,app.process());
+    if (opts.exe) report.version = await app.evaluate(({ app }) => app.getVersion());
     const win = await app.firstWindow();
     await win.waitForLoadState('domcontentloaded');
     await win.waitForFunction(() => Boolean(window.deckstage && document.body?.innerText.includes('空白工作台')), null, {
@@ -356,7 +357,7 @@ async function run() {
     report.guiDual50Zip64 = await runDualDeck8RoundGuiEdit(fixtures.primary50Zip64, fixtures.secondary50Zip64, 50);
 
     // 3. 3x 1080p Shadow DOM Video + 2x Frosted Glass Popups (per package-play-v160.mjs)
-    const { createEmptyProject, syncMultiPagePopupNavHotspots } = await import(
+    const { createEmptyProject, mediaObjects, mediaBindingValid, syncMultiPagePopupNavHotspots } = await import(
       path.join(repoRoot, 'packages/project/dist/index.js')
     );
     const src = await win.evaluate(async (f) => window.deckstage.importPptxPath(f), triple1080Pptx);
@@ -388,19 +389,26 @@ async function run() {
     for (const [id, color] of Object.entries({ A: '#42638d', B: '#63599b', C: '#48806d', D: '#676170' })) {
       p.scenes[id] = panel(id, color);
     }
+    // 三列重排保留原图元归属；裸视频无法与导入时的播放控制槽一一对应。
+    const owners = mediaObjects(vidSlide.html).filter((item) => item.kind === 'video');
+    assert.equal(owners.length, clips.length);
     const strip = clips
-      .map(
-        (url, i) =>
-          `<video muted loop autoplay playsinline src="${url}" style="position:absolute;left:${i * 426}px;width:426px;top:0;height:720px;object-fit:cover"></video>`
-      )
+      .map((url, i) => {
+        const { layer, objectId } = owners[i];
+        return `<div class="pp-media" data-media="video" data-layer="${layer}" data-spid="${objectId}" style="position:absolute;left:${i * 426}px;width:426px;top:0;height:720px">
+          <video muted loop autoplay playsinline src="${url}" style="width:100%;height:100%;object-fit:cover"></video>
+        </div>`;
+      })
       .join('');
     p.scenes.M = {
       ...panel('M', '#080e16'),
       html: `<div class="pp-slide" data-screen="M">${strip}</div>`,
+      playerSlideData: vidSlide.playerSlideData,
       mediaSlots: vidSlide.mediaSlots
         .filter((v) => v.kind === 'video')
         .map((v) => ({ ...v, muted: true, volume: 0, loop: true, autoPlay: true })),
     };
+    assert.ok(mediaBindingValid(p.scenes.M), '三路视频必须与原稿图元和播放控制槽唯一匹配');
 
     const rect = (x, y, width, height) => ({ x, y, width, height });
     const glassItem = (id, sid, stageRect, delay) => ({
@@ -427,7 +435,8 @@ async function run() {
         stripPlates: true,
         keepChartPlate: false,
       },
-      shape: { kind: 'rounded-rect', radius: 16 },
+      // 现行矩形按短边比例定义圆角，保留 1280 × 720 测试画面中的 16 像素半径。
+      shape: { kind: 'rect', radius: 16 / Math.min(stageRect.width * 1280, stageRect.height * 720) },
     });
 
     p.popupGroups = {

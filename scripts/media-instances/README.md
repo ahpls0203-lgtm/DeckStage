@@ -4,8 +4,12 @@
 
 ```sh
 python3 -I -B scripts/media-instances/run.py \
-  --dist "$BUILD/src/apps/desktop/dist" --legacy "$OLD_MUTED" --out "$EVIDENCE"
+  --dist "$BUILD/src/apps/desktop/dist" --legacy "$OLD_MUTED" --out "$EVIDENCE" --require-group-stop
 ```
+
+会场版按[应急保护](../../docs/会场放映最终需求与实施方案.md#应急保护)加上 `--require-group-stop`。
+两路的原声配置和拒播注入点均与旧版一致。一路拒播后，两路都须暂停并静音，观众端保持黑屏，现场记录故障并允许重试。
+复测历史行为时去掉该参数，旧判据仍要求另一路继续播放。两种拒播判据互斥，回执须分列。
 
 `OLD_MUTED` 指向修前留存的合并槽案例目录 `preview-muted-1`，含同次采集的 `project.deckstage`、`sound.pptx` 和 `voice.mp4`。旧稿只读，测试对副本重新绑定路径。三个路径都应在仓外，输出目录须已存在且可写。每次在新批 `ds-storage-*.noindex` 中创建独立的 `instances-*` 目录。预算、基线和中断重入见[本机储存约定](../resize-fidelity/README.md#本机储存约定)。保留 `inputs.json`、各组原始采样、事件与窗口日志、退出码和 `result.json`。非零退出、结果缺失或任何组未完成都不能放行。
 

@@ -1,8 +1,9 @@
 import { usePlaybackKeys } from './usePlaybackKeys.js';
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
-import { AnimatePresence, motion } from 'motion/react';
-import { Play, X } from 'lucide-react';
+import { AnimatePresence } from 'motion/react';
+import { StageMotion, StageMotionPhase } from './StageMotion.js';
+import { X } from 'lucide-react';
 import {
   compilePopupChrome,
   computeFitLayout,
@@ -24,6 +25,8 @@ import type {
 } from '@deckstage/playback';
 import { PopupChrome } from './PopupChrome.js';
 import { SlideRenderer } from './SlideRenderer.js';
+import { StageRuntime, popupLayer, stageLocation } from '../runtime/stage-runtime.js';
+import { useStageReports } from './useStageReports.js';
 import { StageErrorBoundary } from './StageErrorBoundary.js';
 
 export interface AudienceStageProps {
@@ -31,7 +34,10 @@ export interface AudienceStageProps {
   state: StagePlaybackState;
   dispatch: (cmd: PlaybackCommand) => void;
   onReportMediaStates?: (states: Record<string, MediaPlaybackRecoveryState>) => void;
+  /** 旧宿主的兼容入口，仅在明确确认结束后执行。 */
   onEscapeAtRoot?: () => void;
+  onConfirmEnd?: () => void;
+  onVerifyOutput?: () => void;
   penTool?: 'none' | 'laser' | 'pen';
   embedded?: boolean;
   gpuHardwareCompositing?: boolean;
@@ -177,12 +183,206 @@ function getSlideTransitionSpec(transition: MainTransition, direction: 1 | -1) {
   }
 }
 
-export const AudienceStage: React.FC<AudienceStageProps> = ({
+interface SceneSlot {
+  id: string;
+  state: StagePlaybackState;
+  runtime: StageRuntime;
+  generation: number;
+  rebuiltAt?: number;
+}
+
+interface SceneProps extends AudienceStageProps {
+  runtime: StageRuntime;
+  viewport: { width: number; height: number };
+  active: boolean;
+  held: boolean;
+  prepared: boolean;
+  reveal: () => void;
+  rebuild?: () => void;
+  failure: (reason: string) => void;
+}
+
+// 保留插入顺序，返回时不移动原主线节点。备用重建只在原实例确实失效时进行一次。
+export const AudienceStage: React.FC<AudienceStageProps> = props => {
+  const { state, embedded, onConfirmEnd, onEscapeAtRoot, onVerifyOutput } = props;
+  const live = state.live;
+  const id = live?.instanceId ?? 'main';
+  const pending = live?.pending;
+  const epoch = live?.epoch ?? 0;
+  const key = `${id}:${epoch}:${pending ?? ''}`;
+  const [prepared, setPrepared] = useState('');
+  const [replacement, setReplacement] = useState('');
+  const [blocked, setBlocked] = useState('');
+  const [confirming, setConfirming] = useState(false);
+  const outputRef = useRef<HTMLDivElement>(null);
+  const [viewport, setViewport] = useState({ width: 1280, height: 720 });
+  // 当前层和暂存层共用同一输出容器。原生改窗要在首个动画帧之前同步更新，
+  // 嵌入试演等仅容器变化的场合仍由观察器跟进，两条路径按实际尺寸去重。
+  useLayoutEffect(() => {
+    const el = outputRef.current;
+    if (!el) return;
+    const measure = () => ({ width: el.clientWidth || 1280, height: el.clientHeight || 720 });
+    let last = measure();
+    setViewport(last);
+    const syncSize = () => {
+      const size = measure();
+      if (size.width === last.width && size.height === last.height) return;
+      last = size;
+      flushSync(() => setViewport(size));
+    };
+    const ro = new ResizeObserver(syncSize);
+    ro.observe(el);
+    window.addEventListener('resize', syncSize);
+    return () => {
+      window.removeEventListener('resize', syncSize);
+      ro.disconnect();
+    };
+  }, []);
+  const finish = onConfirmEnd ?? onEscapeAtRoot;
+  const requestEnd = finish && !embedded ? () => setConfirming(true) : undefined;
+  const slotsRef = useRef<SceneSlot[]>([]);
+  const primary = useRef(live?.returnSceneId ? null : id);
+  const previous = useRef(id);
+  const latest = useRef(props);
+  latest.current = props;
+  const preparing = pending === 'sending' || pending === 'returning' || pending === 'restoring';
+  const last = preparing && prepared !== key ? previous.current : id;
+  const slots = slotsRef.current.filter(slot => slot.id === id || slot.id === last ||
+    (live?.returnSceneId && slot.id === primary.current));
+  const at = slots.findIndex(slot => slot.id === id);
+  const old = slots[at];
+  const replace = pending === 'restoring' || replacement === key;
+  const front: SceneSlot = old && (!replace || old.rebuiltAt === epoch)
+    ? { ...old, state }
+    : { id, state, runtime: new StageRuntime(), generation: (old?.generation ?? 0) + 1,
+        rebuiltAt: replace ? epoch : undefined };
+  if (at < 0) slots.push(front);
+  else slots[at] = front;
+  useLayoutEffect(() => {
+    slotsRef.current = slots;
+    if (!live?.returnSceneId) primary.current = id;
+    if (!preparing) previous.current = id;
+  });
+  const identify = (cmd: PlaybackCommand) => {
+    props.dispatch(live ? { epoch, instanceId: id, ...cmd } : cmd);
+  };
+  usePlaybackKeys(state, identify, requestEnd, Boolean(embedded || confirming));
+  useEffect(() => {
+    if (embedded || !finish) return;
+    const request = () => setConfirming(true);
+    const cancel = (event: KeyboardEvent) => {
+      if (confirming && event.key === 'Escape') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        setConfirming(false);
+      }
+    };
+    window.addEventListener('deckstage-request-end', request);
+    window.addEventListener('keydown', cancel, true);
+    return () => {
+      window.removeEventListener('deckstage-request-end', request);
+      window.removeEventListener('keydown', cancel, true);
+    };
+  }, [embedded, finish, confirming]);
+
+  const protectedOutput = Boolean(state.awaitingRecoveryResume || live?.fault ||
+    (live && live.mode !== 'live') || pending || blocked === key);
+  const fail = (reason: string) => {
+    if (!live || latest.current.state.live?.epoch !== epoch ||
+        latest.current.state.live?.instanceId !== id || blocked === key) return;
+    front.runtime.silence();
+    setBlocked(key);
+    props.dispatch({ type: 'stage-failed', epoch, instanceId: id, reason });
+  };
+  const canRecover = !embedded && !confirming && !pending && Boolean(finish || onVerifyOutput);
+  const recoveryAction = live?.retryable && live.fault
+    ? { label: '重试', run: () => identify({ type: 'stage-retry' }) }
+    : live?.fault && onVerifyOutput
+      ? { label: '核对输出', run: onVerifyOutput }
+      : !live?.fault && state.awaitingRecoveryResume && live?.mode !== 'black'
+        ? { label: '继续', run: () => identify({ type: 'resume-from-recovery' }) }
+        : undefined;
+  const black = live?.mode === 'black' || blocked === key ||
+    (preparing && last === id && prepared !== key);
+  const viewStyle: React.CSSProperties = { position: 'absolute', inset: 0, background: '#000' };
+
+  return (
+    <div ref={outputRef} style={{ position: 'relative', width: '100%', height: '100%', background: '#000', overflow: 'hidden' }}
+      data-stage-output={black ? 'black' : live?.mode ?? 'live'}>
+      {slots.map(slot => {
+        const active = slot.id === id;
+        const visible = !black && slot.id === last;
+        const inert = !active || !visible || protectedOutput || confirming;
+        return (
+          <div key={`${slot.id}:${slot.generation}`} data-stage-view={active ? 'active' : 'retained'}
+            {...(inert ? { inert: '' } : {})} aria-hidden={!visible || undefined}
+            style={{ ...viewStyle, zIndex: visible ? 1 : 0, opacity: visible ? 1 : 0,
+              pointerEvents: inert ? 'none' : 'auto' }}>
+            <StageErrorBoundary publicOutput resetKey={slot.state.currentMainSceneId ?? ''}
+              onStageFailure={active ? () => fail('观众画面渲染失败') : undefined}>
+              <AudienceScene {...props} state={slot.state} active={active} runtime={slot.runtime} viewport={viewport}
+                held={!active || protectedOutput} prepared={active && prepared === key}
+                dispatch={cmd => {
+                  if (!active || latest.current.state.live?.epoch !== live?.epoch ||
+                      latest.current.state.live?.instanceId !== live?.instanceId) return;
+                  if (cmd.type === 'media-failed' && live) {
+                    const group = state.activeGroups.find(g => g.runtimeInstanceId === cmd.runtimeInstanceId);
+                    const item = group?.items.find(it => it.itemId === cmd.itemId);
+                    const layer = group && item ? popupLayer(group.runtimeInstanceId, item.itemId,
+                      item.pages.length > 1 ? item.pages[item.activePageIndex]?.pageId : undefined) : 'main';
+                    fail(stageLocation(props.project, state, layer, cmd.mediaSlotId) + ' · 播放失败');
+                    return;
+                  }
+                  if (!protectedOutput || cmd.type.startsWith('stage-')) identify(cmd);
+                }}
+                reveal={() => setPrepared(key)}
+                failure={fail}
+                rebuild={active && old && front.rebuiltAt !== epoch ? () => {
+                  setPrepared('');
+                  setReplacement(key);
+                } : undefined}
+              />
+            </StageErrorBoundary>
+          </div>
+        );
+      })}
+      {black && <div data-stage-black aria-hidden="true" style={{ ...viewStyle, zIndex: 2 }} />}
+      {canRecover && recoveryAction && (
+        <button type="button" data-stage-explicit className="ds-btn" style={{ position: 'absolute', right: 20, bottom: 20, zIndex: 3 }}
+          onKeyDown={event => {
+            if (event.key === 'Enter' || event.key === ' ') event.preventDefault();
+          }}
+          onClick={recoveryAction.run}>{recoveryAction.label}</button>
+      )}
+      {finish && confirming && (
+        <div role="alertdialog" aria-modal="true" aria-label="结束放映"
+          style={{ ...viewStyle, zIndex: 5, background: 'rgba(0,0,0,.65)', display: 'flex',
+            justifyContent: 'center', alignItems: 'center', gap: 12 }}>
+          <button type="button" className="ds-btn" autoFocus onClick={() => setConfirming(false)}>取消</button>
+          <button type="button" className="ds-btn" onClick={() => {
+            front.runtime.silence();
+            setConfirming(false);
+            finish();
+          }}>结束放映</button>
+        </div>
+      )}
+    </div>
+  );
+};
+
+const AudienceScene: React.FC<SceneProps> = ({
   project,
   state,
   dispatch,
   onReportMediaStates,
-  onEscapeAtRoot,
+  runtime,
+  viewport,
+  active,
+  held,
+  prepared,
+  reveal,
+  rebuild,
+  failure,
   penTool = 'none',
   embedded = false,
   gpuHardwareCompositing = true,
@@ -190,10 +390,9 @@ export const AudienceStage: React.FC<AudienceStageProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const penCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const drawingRef = useRef(false);
-  const [viewport, setViewport] = useState({ width: 1280, height: 720 });
   const mediaStatesMapRef = useRef<Record<string, MediaPlaybackRecoveryState>>({});
   const onReportMediaStatesRef = useRef(onReportMediaStates);
-  onReportMediaStatesRef.current = onReportMediaStates;
+  onReportMediaStatesRef.current = active && !held ? onReportMediaStates : undefined;
   const prevMainSceneForMediaRef = useRef<string | null>(state.currentMainSceneId);
 
   const handleMediaStateReport = (mediaKey: string, mediaState: MediaPlaybackRecoveryState) => {
@@ -213,7 +412,7 @@ export const AudienceStage: React.FC<AudienceStageProps> = ({
   }, [state.currentMainSceneId]);
 
   useEffect(() => {
-    if (embedded) return;
+    if (embedded || !active) return;
     const flush = () => {
       if (Object.keys(mediaStatesMapRef.current).length > 0) {
         onReportMediaStatesRef.current?.({ ...mediaStatesMapRef.current });
@@ -225,28 +424,11 @@ export const AudienceStage: React.FC<AudienceStageProps> = ({
       window.removeEventListener('beforeunload', flush);
       window.removeEventListener('pagehide', flush);
     };
-  }, [embedded]);
-
-  useLayoutEffect(() => {
-    const el = containerRef.current;
-    if (!el) return;
-    const measure = () => ({ width: el.clientWidth || 1280, height: el.clientHeight || 720 });
-    let last = measure();
-    setViewport(last);
-    const ro = new ResizeObserver(() => {
-      const size = measure();
-      if (size.width === last.width && size.height === last.height) return;
-      last = size;
-      // 在浏览器绘制新窗口尺寸前一并提交舞台边界和内容比例，避免旧几何参与本帧合成。
-      flushSync(() => setViewport(size));
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
+  }, [embedded, active]);
 
   // Pre-warm images for adjacent slides
   useEffect(() => {
-    if (!state.currentMainSceneId || typeof Image === 'undefined') return;
+    if (!active || !state.currentMainSceneId || typeof Image === 'undefined') return;
     const idx = project.mainOrder.indexOf(state.currentMainSceneId);
     if (idx < 0) return;
     const neighborIds = [project.mainOrder[idx + 1], project.mainOrder[idx - 1]].filter(
@@ -274,14 +456,13 @@ export const AudienceStage: React.FC<AudienceStageProps> = ({
     }
   }, [state.currentMainSceneId, project.mainOrder, project.scenes]);
 
-  useEffect(() => {
-    const canvas = penCanvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    ctx?.clearRect(0, 0, canvas.width, canvas.height);
-  }, [state.currentMainSceneId]);
-
-  usePlaybackKeys(state, dispatch, onEscapeAtRoot, embedded);
+  const markInk = useStageReports({ active, samplePeriodically: !embedded, project, state, runtime,
+    surface: containerRef, ink: penCanvasRef, dispatch, reveal, rebuild, failure });
+  useLayoutEffect(() => {
+    if (!held) return;
+    drawingRef.current = false;
+    runtime.silence();
+  }, [held, runtime]);
 
   const mainScene = state.currentMainSceneId ? project.scenes[state.currentMainSceneId] : null;
   const stageLayout = useMemo(() => {
@@ -293,15 +474,21 @@ export const AudienceStage: React.FC<AudienceStageProps> = ({
   const stageRect = stageLayout.contentRect;
   const pausedSet = useMemo(() => new Set(state.pausedVideoLayers), [state.pausedVideoLayers]);
 
+  const navigating = active && state.live?.pending === 'navigate';
+  const phase = navigating ? (prepared ? 'play' : 'prepare')
+    : active && held && state.live?.pending ? 'settle' : held ? 'hold' : 'play';
+
   const activeMainTransition: MainTransition =
     mainScene?.transition && mainScene.transition !== 'inherit'
       ? mainScene.transition
       : project.mainTransition;
 
+  const preparingTx = useRef<number>();
   const [slideTx, setSlideTx] = useState<{
     currentSceneId: string | null;
     outgoingSceneId: string | null;
     reversed: boolean;
+    settled?: boolean;
     txKey: number;
     transition: MainTransition;
     direction: 1 | -1;
@@ -321,11 +508,13 @@ export const AudienceStage: React.FC<AudienceStageProps> = ({
         ? slideTx.currentSceneId
         : null;
     // 立即反向时沿原来的两层退回，保持绘制顺序，避免移动视频 DOM 导致浏览器中断播放。
-    const returning = activeMainTransition !== 'none' && slideTx.outgoingSceneId === mainScene.sceneId;
+    const returning = slideTx.outgoingSceneId === mainScene.sceneId;
+    // 新页仍在准备时撤回，不能把尚未核准的隐藏页突然露在原页上。
+    const unrevealed = returning && preparingTx.current === slideTx.txKey;
     const nextTx = {
       reversed: returning && !slideTx.reversed,
       currentSceneId: mainScene.sceneId,
-      outgoingSceneId: activeMainTransition === 'none' ? null : prevId,
+      outgoingSceneId: unrevealed || (activeMainTransition === 'none' && !navigating) ? null : prevId,
       txKey: state.mainTransitionKey,
       transition: returning ? slideTx.transition : activeMainTransition,
       direction: returning ? slideTx.direction : (state.mainTransitionDirection ?? 1) as 1 | -1,
@@ -342,17 +531,22 @@ export const AudienceStage: React.FC<AudienceStageProps> = ({
 
   const reversed = !!outgoingScene && activeTx.reversed;
   const slides = reversed ? [mainScene, outgoingScene] : [outgoingScene, mainScene];
+  const retain = navigating && state.retainOutgoingSceneId === activeTx.outgoingSceneId;
   const finishTransition = () => {
-    setSlideTx(prev => prev.txKey === activeTx.txKey && prev.outgoingSceneId
-      ? { ...prev, outgoingSceneId: null, reversed: false } : prev);
+    setSlideTx(prev => {
+      if (prev.txKey !== activeTx.txKey || !prev.outgoingSceneId) return prev;
+      if (retain) return prev.settled ? prev : { ...prev, settled: true };
+      return { ...prev, outgoingSceneId: null, reversed: false };
+    });
   };
 
-  useEffect(() => {
+  // 首跳完成后，仅反向待办保留静音原层。失焦、接管和保护都同步释放不再需要的层。
+  useLayoutEffect(() => {
+    preparingTx.current = phase === 'prepare' ? activeTx.txKey : undefined;
     if (!activeTx.outgoingSceneId) return;
-    const ms = Math.max(0, Math.round(transitionSpec.duration * 1000)) + 50;
-    const timer = setTimeout(finishTransition, ms);
-    return () => clearTimeout(timer);
-  }, [activeTx.outgoingSceneId, activeTx.txKey, transitionSpec.duration]);
+    if ((activeTx.settled && !retain) || (held && !navigating && active && !state.live?.pending)) finishTransition();
+    else if (activeTx.transition === 'none' && phase === 'play') finishTransition();
+  }, [activeTx.outgoingSceneId, activeTx.txKey, activeTx.settled, held, navigating, phase, retain]);
 
   const hotspotsForScene = (sceneId: string, multi = false): Hotspot[] =>
     Object.values(project.hotspots).filter(h => h.hostSceneId === sceneId && !h.disabled && (multi || !h.autoPopupNavGroupId));
@@ -406,6 +600,7 @@ export const AudienceStage: React.FC<AudienceStageProps> = ({
   }, [mainScene, state.activeGroups, project.popupGroups, project.scenes]);
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (held) return;
     if (penTool === 'laser') {
       const bounds = e.currentTarget.getBoundingClientRect();
       dispatch({
@@ -420,24 +615,27 @@ export const AudienceStage: React.FC<AudienceStageProps> = ({
       const bounds = canvas.getBoundingClientRect();
       const ctx = canvas.getContext('2d');
       if (ctx) {
-        ctx.lineTo(e.clientX - bounds.left, e.clientY - bounds.top);
+        ctx.lineTo((e.clientX - bounds.left) * canvas.width / bounds.width,
+          (e.clientY - bounds.top) * canvas.height / bounds.height);
+        markInk();
         ctx.stroke();
       }
     }
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (penTool !== 'pen' || !penCanvasRef.current) return;
+    if (held || penTool !== 'pen' || !penCanvasRef.current) return;
     drawingRef.current = true;
     const canvas = penCanvasRef.current;
     const bounds = canvas.getBoundingClientRect();
     const ctx = canvas.getContext('2d');
     if (ctx) {
       ctx.strokeStyle = '#F87171';
-      ctx.lineWidth = 3;
+      ctx.lineWidth = 3 * canvas.width / bounds.width;
       ctx.lineCap = 'round';
       ctx.beginPath();
-      ctx.moveTo(e.clientX - bounds.left, e.clientY - bounds.top);
+      ctx.moveTo((e.clientX - bounds.left) * canvas.width / bounds.width,
+        (e.clientY - bounds.top) * canvas.height / bounds.height);
     }
   };
 
@@ -446,11 +644,15 @@ export const AudienceStage: React.FC<AudienceStageProps> = ({
   };
 
   return (
+    <StageMotionPhase.Provider value={phase}>
     <div
       ref={containerRef}
+      data-stage-frozen={held || undefined}
+      data-stage-still={held && !navigating || undefined}
       onPointerMove={handlePointerMove}
       onPointerDown={handlePointerDown}
       onPointerUp={handlePointerUp}
+      onPointerCancel={handlePointerUp}
       style={{
         position: 'relative',
         width: '100%',
@@ -460,6 +662,16 @@ export const AudienceStage: React.FC<AudienceStageProps> = ({
         userSelect: 'none',
       }}
     >
+      {/* 回滚只复位核准主页面的转场容器。推移到一半时卸掉另一层，不能留下半页黑边。 */}
+      <style>{`
+        [data-stage-frozen] *, [data-stage-frozen] *::before, [data-stage-frozen] *::after {
+          animation-play-state: paused !important;
+        }
+        [data-stage-still] [data-slide-slot="incoming"] {
+          transform: none !important; clip-path: none !important; filter: none !important; opacity: 1 !important;
+        }
+        [data-stage-still] [data-slide-slot="outgoing"] { visibility: hidden !important; }
+      `}</style>
       {/* Active Stage Canvas */}
       <div
         style={{
@@ -481,9 +693,9 @@ export const AudienceStage: React.FC<AudienceStageProps> = ({
             ? (reversed ? transitionSpec.incomingInitial : transitionSpec.incomingAnimate)
             : (reversed ? transitionSpec.outgoingInitial : transitionSpec.outgoingAnimate);
           return (
-            <motion.div
+            <StageMotion
               key={scene.sceneId}
-              data-slide-slot={leaving ? 'outgoing' : 'incoming'}
+              data-slide-slot={leaving ? (activeTx.settled ? 'retained' : 'outgoing') : 'incoming'}
               aria-hidden={leaving || undefined}
               initial={outgoingScene && top && !reversed ? transitionSpec.incomingInitial : false}
               animate={target}
@@ -493,11 +705,14 @@ export const AudienceStage: React.FC<AudienceStageProps> = ({
                 position: 'absolute',
                 inset: 0,
                 zIndex: top ? 2 : 1,
+                visibility: (leaving && activeTx.settled) || (phase === 'prepare' && !leaving && outgoingScene && !reversed)
+                  ? 'hidden' : undefined,
                 pointerEvents: leaving || glassGroupIndex >= 0 ? 'none' : 'auto',
                 willChange: leaving ? 'transform, opacity, filter' : 'transform, opacity, clip-path, filter',
               }}
             >
-              <StageErrorBoundary label={scene.title} resetKey={scene.sceneId}>
+              <StageErrorBoundary publicOutput resetKey={scene.sceneId}
+                onStageFailure={leaving || !active ? undefined : () => failure('主页面渲染失败')}>
                 <SlideRenderer
                   scene={soundForPage(scene, scene.mediaSound)}
                   sharedCss={project.sourceStyles?.[scene.sourceId]}
@@ -506,6 +721,8 @@ export const AudienceStage: React.FC<AudienceStageProps> = ({
                   fitMode="contain"
                   mode="live"
                   mediaLayerKey="main"
+                  stageRuntime={runtime}
+                  restoredAnimationStates={state.restoredAnimationStates}
                   onMediaFailed={leaving ? undefined : (mediaSlotId, recovered) => dispatch({
                     type: recovered ? 'media-recovered' : 'media-failed',
                     runtimeInstanceId: 'main', itemId: scene.sceneId, mediaRunId: scene.sceneId,
@@ -513,7 +730,7 @@ export const AudienceStage: React.FC<AudienceStageProps> = ({
                   })}
                   restoredMediaStates={state.restoredMediaStates}
                   onMediaStateReport={leaving ? undefined : handleMediaStateReport}
-                  videosPaused={leaving || pausedSet.has('main') || Boolean(state.awaitingRecoveryResume)}
+                  videosPaused={held || leaving || pausedSet.has('main')}
                 />
               </StageErrorBoundary>
               {!leaving && hotspotsForScene(scene.sceneId).map((hs) => {
@@ -537,7 +754,7 @@ export const AudienceStage: React.FC<AudienceStageProps> = ({
                   </button>
                 );
               })}
-            </motion.div>
+            </StageMotion>
           );
         })}
 
@@ -575,7 +792,7 @@ export const AudienceStage: React.FC<AudienceStageProps> = ({
             return (
               <React.Fragment key={group.runtimeInstanceId}>
                 {hasGlass && (
-                  <motion.div
+                  <StageMotion
                     initial={{ opacity: 0 }}
                     animate={{ opacity: group.closing ? 0 : 1 }}
                     transition={{ duration: 0.22 }}
@@ -734,7 +951,7 @@ export const AudienceStage: React.FC<AudienceStageProps> = ({
                       }
                     >
                       <AnimatePresence mode="sync" initial={false}>
-                        <motion.div
+                        <StageMotion
                           key={`${itemState.mediaRunId}_${activeSceneId}_${itemState.pageTransitionKey}`}
                           initial={
                             itemState.pageTransitionKey > 0 && itemDef.pageTransition !== 'none'
@@ -757,7 +974,7 @@ export const AudienceStage: React.FC<AudienceStageProps> = ({
                           }}
                           style={{ position: 'absolute', inset: 0 }}
                         >
-                          <StageErrorBoundary label={itemScene.title} resetKey={`${instanceLayerKey}:${activeSceneId}`}>
+                          <StageErrorBoundary publicOutput onStageFailure={!active ? undefined : () => failure('弹窗渲染失败')} resetKey={`${instanceLayerKey}:${activeSceneId}`}>
                             <SlideRenderer
                               scene={soundForPage(itemScene, activePage?.mediaSound)}
                               sharedCss={project.sourceStyles?.[itemScene.sourceId]}
@@ -768,11 +985,14 @@ export const AudienceStage: React.FC<AudienceStageProps> = ({
                               plateMode={chrome.isFrosted ? 'strip' : 'keep'}
                               stripCss={chrome.stripCss}
                               transparentHost={chrome.isFrosted}
-                              mediaLayerKey={itemState.pages.length > 1 && activePage
-                                ? `${instanceLayerKey}:page:${encodeURIComponent(activePage.pageId)}` : instanceLayerKey}
+                              mediaLayerKey={popupLayer(group.runtimeInstanceId, itemDef.itemId,
+                                itemState.pages.length > 1 ? activePage?.pageId : undefined)}
+                              mediaRunId={itemState.mediaRunId}
+                              stageRuntime={runtime}
+                              restoredAnimationStates={state.restoredAnimationStates}
                               restoredMediaStates={state.restoredMediaStates}
                               onMediaStateReport={isExiting || group.closing ? undefined : handleMediaStateReport}
-                              videosPaused={isExiting || group.closing || pausedSet.has(instanceLayerKey) || Boolean(state.awaitingRecoveryResume)}
+                              videosPaused={held || isExiting || group.closing || pausedSet.has(instanceLayerKey)}
                               playEndMode={itemDef.playEndMode}
                               onMediaEnded={(slotId) =>
                                 dispatch({
@@ -841,7 +1061,7 @@ export const AudienceStage: React.FC<AudienceStageProps> = ({
                               </button>
                             );
                           })}
-                        </motion.div>
+                        </StageMotion>
                       </AnimatePresence>
                     </PopupChrome>
                   );
@@ -854,11 +1074,12 @@ export const AudienceStage: React.FC<AudienceStageProps> = ({
         {/* Independent Pen Annotation Canvas Overlay */}
         <canvas
           ref={penCanvasRef}
-          width={Math.max(1, Math.round(stageRect.width))}
-          height={Math.max(1, Math.round(stageRect.height))}
+          width={Math.max(1, Math.round(mainScene?.width ?? 1280))}
+          height={Math.max(1, Math.round(mainScene?.height ?? 720))}
           style={{
             position: 'absolute',
             inset: 0,
+            width: '100%', height: '100%',
             zIndex: 880,
             pointerEvents: penTool === 'pen' ? 'auto' : 'none',
             cursor: penTool === 'pen' ? 'crosshair' : 'default',
@@ -866,7 +1087,7 @@ export const AudienceStage: React.FC<AudienceStageProps> = ({
         />
 
         {/* Laser Pointer Dot */}
-        {state.laserPoint && (
+        {!held && state.laserPoint && (
           <div
             style={{
               position: 'absolute',
@@ -889,8 +1110,7 @@ export const AudienceStage: React.FC<AudienceStageProps> = ({
       {/* Global Big × (appears when >= 2 popup windows are visible; staggered close all) */}
       <AnimatePresence>
         {state.showGlobalCloseAll && (
-          <motion.button
-            type="button"
+          <StageMotion button
             className="ds-popup-close-all"
             aria-label="关闭全部弹窗"
             title="关闭全部弹窗"
@@ -901,55 +1121,11 @@ export const AudienceStage: React.FC<AudienceStageProps> = ({
             onClick={() => dispatch({ type: 'close-all' })}
           >
             <X size={20} strokeWidth={2.4} />
-          </motion.button>
+          </StageMotion>
         )}
       </AnimatePresence>
 
-      {/* Recovery-Hold Safe Pause Bar: holds media & timers until speaker clicks Continue */}
-      <AnimatePresence>
-        {state.awaitingRecoveryResume && !embedded && (
-          <motion.div
-            data-testid="recovery-pause-bar"
-            initial={{ opacity: 0, y: 18 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 12 }}
-            transition={{ duration: 0.2 }}
-            style={{
-              position: 'absolute',
-              left: '50%',
-              bottom: 24,
-              transform: 'translateX(-50%)',
-              zIndex: 960,
-              display: 'flex',
-              alignItems: 'center',
-              gap: 12,
-              padding: '10px 14px 10px 18px',
-              borderRadius: 999,
-              background: 'rgba(15, 23, 42, 0.90)',
-              border: '1px solid rgba(255, 255, 255, 0.18)',
-              boxShadow: '0 14px 36px rgba(0, 0, 0, 0.45)',
-              color: '#F8FAFC',
-              fontSize: 13,
-            }}
-          >
-            <span>
-              {state.recoveryMediaMode === 'fallback-start'
-                ? '旧快照未记录媒体时码，已从该页媒体起点恢复并暂停'
-                : state.recoveryMediaMode === 'exact'
-                  ? '已恢复现场并暂停在保存位置（已定位保存时码，音视频与定时调度已暂停）'
-                  : '已恢复现场并暂停在保存位置（音视频与定时调度已暂停）'}
-            </span>
-            <button
-              type="button"
-              className="ds-btn ds-btn-primary"
-              style={{ height: 34, padding: '0 16px', borderRadius: 999, fontWeight: 600 }}
-              onClick={() => dispatch({ type: 'resume-from-recovery' })}
-            >
-              <Play size={14} /> 继续
-            </button>
-          </motion.div>
-        )}
-      </AnimatePresence>
     </div>
+    </StageMotionPhase.Provider>
   );
 };

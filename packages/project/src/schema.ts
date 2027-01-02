@@ -366,11 +366,34 @@ export const MediaPlaybackRecoveryStateSchema = z.object({
   currentTime: z.number().nonnegative(),
   paused: z.boolean().default(false),
   ended: z.boolean().default(false),
+  muted: z.boolean().optional(),
+  volume: z.number().min(0).max(1).optional(),
+  trimInMs: z.number().nonnegative().optional(),
+  trimOutMs: z.number().nonnegative().optional(),
+  mediaRunId: z.string().optional(),
+  directlyControlled: z.boolean().optional(),
 });
 export type MediaPlaybackRecoveryState = z.infer<typeof MediaPlaybackRecoveryStateSchema>;
 
+// 延迟尚未结束时 elapsedMs 为负数，未启动的步骤用 null，与正在运行的零时刻区分。
+export const AnimationRecoveryStateSchema = z.object({
+  step: z.number().int().nonnegative(),
+  elapsedMs: z.number().finite().nullable(),
+  lastMainMediaAgoMs: z.number().finite().nullable(),
+  doneCommands: z.array(z.string()),
+  triggers: z.array(z.object({
+    index: z.number().int().nonnegative(),
+    step: z.number().int().nonnegative(),
+    elapsedMs: z.number().finite().nullable(),
+  })),
+});
+export type AnimationRecoveryState = z.infer<typeof AnimationRecoveryStateSchema>;
+
 export const RecoveryItemStateSchema = z.object({
   activePageIndex: z.number().int().nonnegative(),
+  mediaRunId: z.string().optional(),
+  pageTransitionKey: z.number().int().nonnegative().optional(),
+  zOrder: z.number().optional(),
   activePageId: z.string().optional(),
   pagePinned: z.boolean().default(false),
   pageManualTakeover: z.boolean().default(false),
@@ -383,7 +406,19 @@ export const RecoveryItemStateSchema = z.object({
 });
 export type RecoveryItemState = z.infer<typeof RecoveryItemStateSchema>;
 
-export const RecoverySnapshotSchema = z.object({
+const RecoverySceneSchema = z.object({
+  formatVersion: z.literal(1).optional(),
+  projectId: z.string().optional(),
+  instanceId: z.string().optional(),
+  epoch: z.number().int().nonnegative().optional(),
+  mainTransitionKey: z.number().int().nonnegative().optional(),
+  mainOrder: z.array(z.string()).optional(),
+  sceneFingerprints: z.record(z.string(), z.string()).optional(),
+  mode: z.enum(['live', 'hold', 'black']).optional(),
+  fault: z.string().optional(),
+  showAudienceHotspotHints: z.boolean().optional(),
+  animationStates: z.record(z.string(), AnimationRecoveryStateSchema).optional(),
+  ink: z.string().optional(),
   savedAt: z.string(),
   projectRevision: z.number().int(),
   currentMainSceneId: z.string(),
@@ -395,6 +430,8 @@ export const RecoverySnapshotSchema = z.object({
       hotspotId: z.string(),
       hostInstanceId: z.string(),
       visibleItemIds: z.array(z.string()),
+      retained: z.boolean().optional(),
+      originRect: z.object({ x: z.number(), y: z.number(), width: z.number(), height: z.number() }).optional(),
       mediaTimes: z.record(z.string(), z.number()),
       pinnedItemId: z.string().nullable().optional(),
       focusedItemId: z.string().nullable().optional(),
@@ -403,6 +440,8 @@ export const RecoverySnapshotSchema = z.object({
     })
   ),
 });
+// 顶层永远是主线，临时查看只有一份独立进度，禁止递归返回栈。
+export const RecoverySnapshotSchema = RecoverySceneSchema.extend({ reference: RecoverySceneSchema.optional() });
 export type RecoverySnapshot = z.infer<typeof RecoverySnapshotSchema>;
 
 /**

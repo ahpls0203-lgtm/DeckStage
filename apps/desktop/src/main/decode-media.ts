@@ -91,7 +91,9 @@ export async function runPage<T>(folder:string, file:string, scripts:string[], s
   try {
     await call;
   } finally {
-    console.info('离线媒体检查进程退出', call.child.pid, call.child.exitCode, call.child.signalCode);
+    // 工程工具以逐行 JSON 采集回执，保留成功与异常退出的原始状态。
+    console.info(JSON.stringify({ event: '离线媒体检查进程退出', pid: call.child.pid,
+      code: call.child.exitCode, signal: call.child.signalCode }));
   }
   return JSON.parse(await fs.readFile(path.join(folder, 'results.json'), 'utf8')) as T[];
 }
@@ -103,21 +105,37 @@ async function decode(streams: Stream[], signal?: AbortSignal) {
   try {
     await server.start();
     const requests: DecodeRequest[] = [];
-    for (const { source, asset, optimized, mime } of streams) {
-      const assetId = String(requests.length);
+    const requested: number[] = [];
+    const output = new Array<DecodeResult>(streams.length);
+    for (const [i, { source, asset, optimized, mime }] of streams.entries()) {
+      signal?.throwIfAborted();
+      const assetId = String(i);
       const size = optimized ? (await fs.stat(asset.optimizedFilePath!)).size : asset.uncompressedSize;
       server.registerAssets(source.originalPath, { [assetId]: { ...asset, assetId, mimeType: mime,
         optimizedFilePath: optimized ? asset.optimizedFilePath : undefined } });
+      try {
+        await server.prepareForDecode(assetId, signal);
+      } catch {
+        signal?.throwIfAborted();
+        output[i] = { video: 0, audio: 0, pictures: 0, error: '待检媒体解压或原流校验失败' };
+        continue;
+      }
+      requested.push(i);
       requests.push({ url: server.getMediaUrl(assetId), mime, size });
     }
     signal?.throwIfAborted();
+    if (!requests.length) return output;
     const results = await probe(folder, requests, signal);
-    return results.map((result, i) => {
+    if (results.length !== requests.length) throw Error('原生解码结果缺项');
+    results.forEach((result, index) => {
+      const i = requested[index];
       const { asset, optimized } = streams[i];
       const expected = optimized ? asset.optimizedSha256 : asset.sha256;
       // 视频走 Range 抽验。原流与完整 ZIP 在进入检查页前已逐字节校验，图片另核 HTTP 全件。
-      return !streams[i].mime.startsWith('image/') || hashes.get(String(i)) === expected ? result : { ...result, error: '检查时实际读取的媒体与原流不一致' };
+      output[i] = !streams[i].mime.startsWith('image/') || hashes.get(String(i)) === expected
+        ? result : { ...result, error: '检查时实际读取的媒体与原流不一致' };
     });
+    return output;
   } finally {
     await server.stop();
     await fs.rm(folder, { recursive: true, force: true });

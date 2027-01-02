@@ -1,17 +1,21 @@
 import {
-  createId, getPopupItemPages, resolveVideoCue, cueProblem, type CueVideo,
+  createId, getPopupItemPages, resolveVideoCue, cueProblem, RecoverySnapshotSchema, type CueVideo,
   type DeckProject,
   type MediaPlaybackRecoveryState,
   type PopupItem,
   type RecoverySnapshot,
 } from '@deckstage/project';
 import type {
+  LiveStageState, StageReport, StageSample,
   PlaybackCommand,
   PlaybackEngineCallbacks,
   RuntimeGroupInstance,
   RuntimePopupItemState,
   StagePlaybackState,
 } from './types.js';
+import { dropInactivePageMedia, readSample, serializeScene, snapshotMatches, type SceneRecord, type SessionState } from './stage-record.js';
+
+type QueuedNavigation = Extract<PlaybackCommand, { type: 'nav-next' | 'nav-prev' | 'nav-goto' | 'stage-send' }>;
 
 interface ScheduledTimer {
   runtimeInstanceId: string;
@@ -32,7 +36,20 @@ const STAGGER_STEP_MS = 50;
  */
 export class PlaybackEngine {
   private project: DeckProject;
-  private state: StagePlaybackState;
+  private state: SessionState;
+  private readonly requireStageAck: boolean;
+  private sample?: StageSample;
+  private confirmed?: SceneRecord;
+  private rollback?: SceneRecord;
+  private returnPoint?: SceneRecord;
+  private captureTarget?: string;
+  private queued?: QueuedNavigation;
+  private precedingNavEpoch?: number;
+  private watchdog?: ReturnType<typeof setTimeout>;
+  private retry?: 'capture' | 'return' | 'render';
+  private mediaFault?: string;
+  private needsReconstruction = false;
+  private destroyed = false;
   private readonly listeners = new Set<(state: StagePlaybackState) => void>();
   private readonly timers = new Map<string, ScheduledTimer>();
   private readonly pageTimers = new Map<string, ScheduledTimer>();
@@ -47,9 +64,11 @@ export class PlaybackEngine {
 
   constructor(project: DeckProject, callbacks?: PlaybackEngineCallbacks) {
     this.project = project;
+    this.requireStageAck = Boolean(callbacks?.requireStageAck);
     const initialMain = project.homeSceneId ?? project.mainOrder[0] ?? Object.keys(project.scenes)[0] ?? null;
     this.state = {
       version: 1,
+      live: { mode: 'live', epoch: 1, instanceId: createId('stage') },
       currentMainSceneId: initialMain,
       mainTransitionKey: 1,
       mainTransitionDirection: 1,
@@ -85,9 +104,14 @@ export class PlaybackEngine {
     this.recomputeAndEmit();
   }
 
-  getState(): StagePlaybackState {
+  getState(): SessionState {
+    const retainOutgoingSceneId = this.queuedReverseSceneId();
     return {
       ...this.state,
+      ...(retainOutgoingSceneId ? { retainOutgoingSceneId } : {}),
+      live: { ...this.state.live },
+      restoredMediaStates: structuredClone(this.state.restoredMediaStates),
+      restoredAnimationStates: structuredClone(this.state.restoredAnimationStates),
       activeGroups: this.state.activeGroups.map((g) => ({
         ...g,
         items: g.items.map((it) => ({ ...it, pages: [...it.pages] })),
@@ -112,16 +136,24 @@ export class PlaybackEngine {
   }
 
   destroy(): void {
+    this.destroyed = true;
+    this.nextEpoch();
+    this.queued = this.returnPoint = this.rollback = this.sample = this.confirmed = undefined;
+    this.clearClocks();
+    this.listeners.clear();
+  }
+
+  private clearClocks(): void {
     for (const t of this.timers.values()) clearTimeout(t.handle);
     this.timers.clear();
     for (const pt of this.pageTimers.values()) clearTimeout(pt.handle);
     this.pageTimers.clear();
     for (const ct of this.closeTimers) clearTimeout(ct);
     this.closeTimers.clear();
-    this.listeners.clear();
   }
 
   handleEscape(): boolean {
+    if (this.destroyed || this.locked || this.state.live.closingForNavigation) return false;
     const openGroups = this.state.activeGroups.filter((g) => !g.closing);
     if (openGroups.length === 0) return false;
     const topmost = openGroups[openGroups.length - 1];
@@ -130,6 +162,7 @@ export class PlaybackEngine {
   }
 
   dispatch(cmd: PlaybackCommand): void {
+    if (this.destroyed || this.routeStageCommand(cmd)) return;
     switch (cmd.type) {
       case 'nav-next':
         this.navigateMainDelta(1);
@@ -202,106 +235,489 @@ export class PlaybackEngine {
         this.state.laserPoint = cmd.point;
         this.recomputeAndEmit();
         return;
-      case 'restart-current-main':
-        this.state.awaitingRecoveryResume = false;
-        this.state.restoredMediaStates = undefined;
-        this.state.recoveryMediaMode = 'none';
-        this.recoveryHoldTargetPaused.clear();
-        this.closeAllGroupsImmediate();
-        this.state.mainTransitionKey += 1;
-        this.recomputeAndEmit();
-        return;
-      case 'restore-snapshot':
-        this.restoreSnapshot(cmd.snapshot, cmd.pauseOnRestore);
-        return;
-      case 'resume-from-recovery':
-        this.resumeFromRecovery();
-        return;
     }
+  }
+
+  private get locked(): boolean {
+    const live = this.state.live;
+    return this.state.awaitingRecoveryResume || live.mode !== 'live' || Boolean(live.pending || live.fault);
+  }
+
+  private get exiting(): boolean {
+    return this.state.activeGroups.some(group => group.closing || group.items.some(item => item.status === 'exiting'));
+  }
+
+  private nextEpoch(navigating = false): void {
+    const live = this.state.live;
+    if (this.watchdog) clearTimeout(this.watchdog);
+    this.watchdog = undefined;
+    this.precedingNavEpoch = navigating ? live.epoch : undefined;
+    live.epoch += 1;
+    live.pending = undefined;
+    live.closingForNavigation = undefined;
+    this.captureTarget = undefined;
+  }
+
+  private routeStageCommand(cmd: PlaybackCommand): boolean {
+    const live = this.state.live;
+    const step = cmd.type === 'nav-next' || cmd.type === 'nav-prev';
+    // 遮挡优先，允许同会话的紧急按键抢断尚未送达的换页通知。窗口身份由宿主校验。
+    const emergency = cmd.type === 'stage-black' || cmd.type === 'stage-hold' ||
+      cmd.type === 'stage-protect' || cmd.type === 'stage-cancel-queue';
+    if (!emergency && cmd.instanceId !== undefined && cmd.instanceId !== live.instanceId) return true;
+    if (!emergency && cmd.epoch !== undefined && cmd.epoch !== live.epoch) {
+      // 第二个独立按键可能发自尚未收到新页状态的窗口，只跨相邻一次普通翻页。
+      const sendDuringNavigation = cmd.type === 'stage-send' && (live.pending === 'navigate' || live.closingForNavigation);
+      if ((!step && !sendDuringNavigation) || cmd.epoch !== this.precedingNavEpoch || cmd.instanceId !== live.instanceId) return true;
+      this.precedingNavEpoch = undefined;
+    }
+    switch (cmd.type) {
+      case 'stage-captured':
+      case 'stage-ready':
+      case 'stage-failed':
+      case 'stage-sample':
+        this.onStageReport(cmd);
+        return true;
+      case 'stage-cancel-queue':
+        this.setQueuedNavigation();
+        return true;
+      case 'stage-protect':
+        this.protect(cmd.black ? 'black' : 'hold', cmd.reason || '请核实放映设备', false, cmd.rendererLost);
+        return true;
+      case 'stage-black':
+        if (live.mode !== 'black' || live.pending) this.protect('black');
+        return true;
+      case 'stage-hold':
+        if (live.mode === 'live' || live.pending === 'resume') this.protect('hold');
+        return true;
+      case 'stage-clear-fault':
+        if (live.fault && !live.retryable && !live.pending) {
+          this.nextEpoch();
+          live.fault = this.mediaFault;
+          live.retryable = Boolean(this.mediaFault);
+          if (this.needsReconstruction && !live.fault) {
+            // 认屏通过不代表解码和定位成功。只有新进程核实每一路后才能撤黑。
+            this.needsReconstruction = false;
+            this.waitFor('restoring');
+          } else this.recomputeAndEmit();
+        }
+        return true;
+      case 'stage-retry':
+        if (live.fault && live.retryable && !live.pending) {
+          live.fault = live.retryable = undefined;
+          if (this.retry === 'return' && this.returnPoint) this.returnToMain(true);
+          else if (this.retry === 'capture') {
+            this.nextEpoch();
+            this.waitFor('capture');
+          } else this.rebuild();
+        }
+        return true;
+      case 'restart-current-main':
+        if (!live.pending && !live.closingForNavigation &&
+            (live.fault ? live.retryable : this.state.awaitingRecoveryResume || live.mode === 'live')) this.restartMain();
+        return true;
+      case 'restore-snapshot':
+        if (!this.locked && !this.returnPoint && (!this.requireStageAck || !live.closingForNavigation)) {
+          this.restoreSnapshot(cmd.snapshot, cmd.pauseOnRestore);
+        }
+        return true;
+    }
+    if (live.fault) return true;
+    if (live.pending === 'navigate' || live.closingForNavigation || this.exiting) {
+      if (cmd.type === 'stage-return' && this.returnPoint) {
+        this.returnToMain();
+      } else if (step || cmd.type === 'nav-goto' || cmd.type === 'stage-send') {
+        this.queueNavigation(cmd);
+      } else if (!live.pending && !live.closingForNavigation) {
+        return this.locked;
+      }
+      return true;
+    }
+    if (live.pending) return true;
+    switch (cmd.type) {
+      case 'stage-unblack':
+        if (live.mode === 'black') this.protect('hold');
+        return true;
+      case 'stage-resume':
+      case 'resume-from-recovery':
+        if (live.mode === 'hold' && this.state.awaitingRecoveryResume === (cmd.type === 'resume-from-recovery')) {
+          this.nextEpoch();
+          this.waitFor('resume');
+        }
+        return true;
+      case 'stage-send':
+        if (this.canSend(cmd.sceneId)) this.sendReference(cmd.sceneId);
+        return true;
+      case 'stage-return':
+        if (this.returnPoint && !this.state.awaitingRecoveryResume) this.returnToMain();
+        return true;
+      default:
+        return this.locked;
+    }
+  }
+
+  // 只为单个已排队的原路返回保留现有两层，清队或送出接管时同步撤销。
+  private queuedReverseSceneId(): string | undefined {
+    const cmd = this.queued;
+    const { live } = this.state;
+    const previous = this.rollback?.state.currentMainSceneId;
+    if (!this.requireStageAck || !cmd || cmd.type === 'stage-send' || live.pending !== 'navigate' ||
+        cmd.instanceId !== live.instanceId || cmd.epoch !== live.epoch ||
+        !previous || !this.project.scenes[previous]) return;
+    const target = cmd.type === 'nav-goto' ? cmd.sceneId : this.mainStep(cmd.type === 'nav-next' ? 1 : -1);
+    if (target === previous) return previous;
+  }
+
+  private setQueuedNavigation(cmd?: QueuedNavigation): void {
+    const previous = this.queuedReverseSceneId();
+    this.queued = cmd;
+    if (previous !== this.queuedReverseSceneId()) this.recomputeAndEmit();
+  }
+
+  // 换页画面可能先于观众回执到达。普通跳页和翻页笔共用一个位置，明确送出优先。
+  private queueNavigation(cmd: QueuedNavigation): void {
+    const { live, currentMainSceneId } = this.state;
+    if (cmd.type === 'stage-send') {
+      if (!this.canSend(cmd.sceneId)) return;
+    } else {
+      if (this.queued || live.mode !== 'live' || this.state.awaitingRecoveryResume) return;
+      if (cmd.type === 'nav-goto' && (!this.project.scenes[cmd.sceneId] ||
+          (!live.closingForNavigation && cmd.sceneId === currentMainSceneId))) return;
+      // 明确点回正在离场的原页，直接撤回未核准的切换。原快照仍受保护，新代须单独回执。
+      if (cmd.type === 'nav-goto' && live.pending === 'navigate' &&
+          this.rollback?.state.currentMainSceneId === cmd.sceneId) {
+        const { mainTransitionKey, mainTransitionDirection } = this.state;
+        this.install(this.rollback);
+        this.nextEpoch();
+        this.state.mainTransitionKey = mainTransitionKey + 1;
+        this.state.mainTransitionDirection = mainTransitionDirection === 1 ? -1 : 1;
+        this.waitFor('navigate');
+        return;
+      }
+    }
+    // 只在本次正在等待的切换被确认后执行，保护、换场或失焦会作废待办。
+    this.setQueuedNavigation({ ...cmd, epoch: live.epoch, instanceId: live.instanceId });
+  }
+
+  private canSend(sceneId: string): boolean {
+    return !this.state.awaitingRecoveryResume && this.state.live.mode !== 'black' &&
+      this.project.mainOrder.includes(sceneId) && Boolean(this.project.scenes[sceneId]);
+  }
+
+  private waitFor(pending: NonNullable<LiveStageState['pending']>): void {
+    const live = this.state.live;
+    live.pending = pending;
+    if (!this.requireStageAck) {
+      this.completePhase();
+      return;
+    }
+    const { epoch, instanceId } = live;
+    // 计时只能触发保护。收到观众端本实例、本代回执后才可提交。
+    this.watchdog = setTimeout(() => {
+      if (this.state.live.epoch === epoch && this.state.live.instanceId === instanceId && this.state.live.pending === pending) {
+        this.protect('black', '观众画面尚未确认，请核对设备后重试', true);
+      }
+    }, 20_000);
+    this.recomputeAndEmit();
+  }
+
+  private onStageReport(report: StageReport): void {
+    const live = this.state.live;
+    if (report.epoch !== live.epoch || report.instanceId !== live.instanceId) return;
+    if (report.type === 'stage-failed') {
+      if (!live.fault) this.protect('black', report.reason || '观众画面未就绪，请重试', true);
+      return;
+    }
+    if (report.type === 'stage-sample') {
+      if (live.pending || live.closingForNavigation || live.fault || this.exiting) return;
+    } else if (report.type === 'stage-captured' ? live.pending !== 'capture' : !live.pending || live.pending === 'capture') {
+      return;
+    }
+    const sample = readSample(this.project, this.state, report, this.sample?.ink);
+    if (!sample) {
+      if (report.type !== 'stage-sample') this.protect('hold', '未收齐当前页的媒体或动画位置，请重试', true);
+      return;
+    }
+    const expected = this.returnPoint?.state.live.instanceId === live.instanceId
+      ? this.returnPoint.sample?.mediaStates : this.state.restoredMediaStates;
+    if ((live.pending === 'returning' || live.pending === 'restoring') && expected) {
+      for (const [key, saved] of Object.entries(expected)) {
+        const actual = sample.mediaStates[key];
+        if (!actual || Math.abs(actual.currentTime * 1000 - saved.currentTime * 1000) > 50 ||
+            actual.ended !== saved.ended || actual.paused !== saved.paused ||
+            (saved.muted !== undefined && actual.muted !== saved.muted) ||
+            (saved.volume !== undefined && actual.volume !== saved.volume)) {
+          this.protect('black', '原现场媒体位置、播停或音量不一致，请重试', true);
+          return;
+        }
+      }
+    }
+    this.sample = sample;
+    if (report.type === 'stage-sample') {
+      this.confirmed = this.checkpoint();
+      return;
+    }
+    if (report.type === 'stage-captured' && this.captureTarget) this.openReference(this.captureTarget);
+    else this.completePhase();
+  }
+
+  private completePhase(): void {
+    const live = this.state.live;
+    const pending = live.pending;
+    const reverse = this.queuedReverseSceneId() && this.queued;
+    if (this.watchdog) clearTimeout(this.watchdog);
+    this.watchdog = undefined;
+    this.rollback = undefined;
+    live.pending = undefined;
+    this.needsReconstruction = false;
+    this.mediaFault = this.retry = undefined;
+    if (pending === 'returning' || (pending === 'restoring' && this.returnPoint?.state.live.instanceId === live.instanceId)) {
+      this.returnPoint = undefined;
+      live.returnSceneId = undefined;
+    }
+    if (this.sample) this.confirmed = this.checkpoint();
+    if (reverse) {
+      // 首跳已经真实呈现。直接进入下一代，避免中间短暂解静音、重启计时和卸载原层。
+      this.queued = undefined;
+      this.dispatch(reverse);
+      return;
+    }
+    if (pending === 'resume') {
+      live.mode = 'live';
+      if (this.state.awaitingRecoveryResume) return this.resumeFromRecovery();
+    }
+    this.resumeClocks();
+    this.recomputeAndEmit();
+  }
+
+  private protect(mode: 'hold' | 'black', reason?: string, retryable = false, rendererLost = false): void {
+    const before = this.state.live;
+    const returning = before.pending === 'returning' ||
+      (before.pending === 'restoring' && this.returnPoint?.state.live.instanceId === before.instanceId);
+    if (reason && retryable) {
+      this.retry = returning ? 'return' : before.pending === 'capture' ? 'capture' : 'render';
+      this.mediaFault = reason;
+    }
+    this.queued = undefined;
+    this.freezeClocks();
+    if (this.rollback) {
+      this.install(this.rollback);
+      if (before.pending === 'sending' && this.returnPoint?.state.live.instanceId === this.state.live.instanceId) {
+        this.returnPoint = undefined;
+      }
+      this.rollback = undefined;
+    }
+    if (rendererLost) {
+      // 新窗口没有旧的媒体元素。优先保留冻结瞬间的计时，缺路时整体退回完整现场。
+      const valid = readSample(this.project, this.state, this.sample ?? {});
+      if (valid) {
+        this.sample = valid;
+        this.applySample();
+      } else if (this.confirmed?.state.live.instanceId === this.state.live.instanceId) {
+        this.install(this.confirmed);
+      } else {
+        this.clearSample();
+        this.mediaFault = '中断前未取得完整位置，请核对后重开当前页。';
+        this.retry = 'render';
+      }
+      this.needsReconstruction = true;
+    }
+    this.nextEpoch();
+    const live = this.state.live;
+    live.mode = before.mode === 'black' && reason ? 'black' : mode;
+    live.fault = reason ?? before.fault ?? this.mediaFault;
+    live.retryable = reason ? retryable : before.retryable ?? Boolean(this.mediaFault);
+    this.state.laserPoint = null;
+    this.recomputeAndEmit();
+  }
+
+  private writeRemaining(state: StagePlaybackState): void {
+    const now = Date.now();
+    for (const group of state.activeGroups) for (const item of group.items) {
+      const key = `${group.runtimeInstanceId}:${item.itemId}`;
+      const page = this.pageTimers.get(key);
+      const delay = this.timers.get(key);
+      if (page) item.pageRemainingMs = Math.max(1, page.durationMs - (now - page.startedAt));
+      if (delay) item.remainingDelayMs = Math.max(0, delay.durationMs - (now - delay.startedAt));
+    }
+  }
+
+  private freezeClocks(): void {
+    this.writeRemaining(this.state);
+    this.navEpoch++;
+    this.clearClocks();
+  }
+
+  private resumeClocks(): void {
+    if (this.locked) return;
+    for (const group of this.state.activeGroups) {
+      const def = this.project.popupGroups[group.groupId];
+      if (!def || group.closing) continue;
+      for (const item of group.items) {
+        const itemDef = def.items.find(d => d.itemId === item.itemId);
+        if (!itemDef) continue;
+        if (item.status === 'visible') {
+          this.schedulePopupPageTimer(group, item, itemDef, item.pageRemainingMs);
+        } else if (!group.paused && item.status === 'waiting' && item.delayStarted && itemDef.cue.type === 'afterDelay') {
+          this.startDelayTimer(group, item, itemDef, item.remainingDelayMs);
+        }
+      }
+    }
+  }
+
+  private checkpoint(): SceneRecord {
+    const state = structuredClone(this.state);
+    this.writeRemaining(state);
+    state.laserPoint = null;
+    state.live.pending = undefined;
+    state.live.closingForNavigation = undefined;
+    for (const group of state.activeGroups) group.paused = this.recoveryHoldTargetPaused.get(group.runtimeInstanceId) ?? group.paused;
+    return { state, sample: this.sample, savedAt: new Date().toISOString() };
+  }
+
+  private install(record: SceneRecord): void {
+    const { version, live } = this.state;
+    this.state = structuredClone(record.state);
+    this.state.version = version;
+    this.state.live.epoch = live.epoch;
+    this.sample = record.sample;
+    this.applySample();
+  }
+
+  private applySample(): void {
+    if (!this.sample) return;
+    this.state.restoredMediaStates = this.sample.mediaStates;
+    this.state.restoredAnimationStates = this.sample.animationStates;
+    this.state.restoredInk = this.sample.ink;
+  }
+
+  private clearSample(): void {
+    this.sample = undefined;
+    this.state.restoredMediaStates = undefined;
+    this.state.restoredAnimationStates = undefined;
+    this.state.restoredInk = undefined;
+    this.state.recoveryMediaMode = 'none';
+    this.state.laserPoint = null;
+  }
+
+  private sendReference(sceneId: string): void {
+    this.queued = undefined;
+    this.freezeClocks();
+    if (!this.requireStageAck || this.returnPoint) return this.openReference(sceneId);
+    this.nextEpoch();
+    this.captureTarget = sceneId;
+    this.waitFor('capture');
+  }
+
+  private openReference(sceneId: string): void {
+    this.rollback = this.checkpoint();
+    this.returnPoint ??= this.rollback;
+    this.nextEpoch();
+    this.state.live.returnSceneId = this.returnPoint.state.currentMainSceneId ?? undefined;
+    this.state.live.instanceId = createId('stage');
+    this.closeAllGroupsImmediate();
+    this.clearSample();
+    this.state.currentMainSceneId = sceneId;
+    this.state.mainTransitionKey++;
+    this.state.mainTransitionDirection = 1;
+    this.waitFor('sending');
+  }
+
+  private returnToMain(rebuild = false): void {
+    if (!this.returnPoint) return;
+    this.queued = undefined;
+    this.freezeClocks();
+    this.rollback ??= this.checkpoint();
+    const { mode } = this.state.live;
+    this.install(this.returnPoint);
+    this.nextEpoch();
+    if (mode !== 'live') this.state.live.mode = mode;
+    this.state.live.returnSceneId = this.state.currentMainSceneId ?? undefined;
+    this.waitFor(rebuild ? 'restoring' : 'returning');
+  }
+
+  private rebuild(): void {
+    this.nextEpoch();
+    this.applySample();
+    this.waitFor('restoring');
+  }
+
+  private restartMain(): void {
+    this.queued = this.rollback = undefined;
+    this.needsReconstruction = false;
+    this.mediaFault = this.retry = undefined;
+    this.nextEpoch();
+    this.state.live.fault = this.state.live.retryable = undefined;
+    this.state.awaitingRecoveryResume = false;
+    this.recoveryHoldTargetPaused.clear();
+    this.closeAllGroupsImmediate();
+    this.clearSample();
+    this.state.mainTransitionKey++;
+    this.waitFor('restoring');
   }
 
   exportRecoverySnapshot(
     mediaTimes: Record<string, number> = {},
     mediaStates?: Record<string, MediaPlaybackRecoveryState>
   ): RecoverySnapshot {
-    const now = Date.now();
-    const normalizedMediaStates: Record<string, MediaPlaybackRecoveryState> = {};
-    const normalizedMediaTimes: Record<string, number> = { ...mediaTimes };
-    if (mediaStates) {
-      for (const [k, v] of Object.entries(mediaStates)) {
-        if (typeof v?.currentTime === 'number' && Number.isFinite(v.currentTime) && v.currentTime >= 0) {
-          normalizedMediaStates[k] = {
-            currentTime: v.currentTime,
-            paused: Boolean(v.paused),
-            ended: Boolean(v.ended),
-          };
-          normalizedMediaTimes[k] = v.currentTime;
-        }
-      }
+    // 纯计算调用可读取退出动画的中间态。实际放映与持久化始终走稳定入口。
+    if (this.requireStageAck) return this.exportStableRecoverySnapshot(mediaTimes, mediaStates);
+    return this.includeMainScene(serializeScene(this.project, this.checkpoint(), mediaTimes, mediaStates));
+  }
+
+  exportStableRecoverySnapshot(
+    mediaTimes: Record<string, number> = {},
+    mediaStates?: Record<string, MediaPlaybackRecoveryState>
+  ): RecoverySnapshot {
+    const record = this.rollback ?? this.checkpoint();
+    const sample = readSample(this.project, record.state, record.sample ?? {
+      mediaStates: this.rollback ? record.state.restoredMediaStates : mediaStates ?? record.state.restoredMediaStates,
+      animationStates: record.state.restoredAnimationStates, ink: record.state.restoredInk,
+    });
+    // 新弹窗或内页尚未采齐时，不能把旧时码套在新的可见窗口集合上。
+    const confirmed = this.confirmed;
+    if (!sample && confirmed?.state.live.instanceId === record.state.live.instanceId) {
+      return this.includeMainScene(serializeScene(this.project, confirmed));
     }
-    return {
-      savedAt: new Date(now).toISOString(),
-      projectRevision: this.project.activeRevision,
-      currentMainSceneId: this.state.currentMainSceneId ?? '',
-      mediaStates: Object.keys(normalizedMediaStates).length > 0 ? normalizedMediaStates : undefined,
-      activeGroups: this.state.activeGroups
-        .filter((g) => !g.closing)
-        .map((g) => {
-          const itemStates: Record<
-            string,
-            {
-              activePageIndex: number;
-              activePageId?: string;
-              pagePinned: boolean;
-              pageManualTakeover: boolean;
-              pageRemainingMs: number;
-              remainingDelayMs?: number;
-              delayStarted?: boolean;
-              status?: RuntimePopupItemState['status'];
-            }
-          > = {};
-          for (const item of g.items) {
-            const key = `${g.runtimeInstanceId}:${item.itemId}`;
-            const running = this.pageTimers.get(key);
-            const liveRemainingMs = running
-              ? Math.max(1, Math.round(running.durationMs - (now - running.startedAt)))
-              : item.pageRemainingMs;
-            const runningDelay = this.timers.get(key);
-            const liveDelayMs = runningDelay
-              ? Math.max(0, Math.round(runningDelay.durationMs - (now - runningDelay.startedAt)))
-              : item.remainingDelayMs;
-            itemStates[item.itemId] = {
-              activePageIndex: item.activePageIndex,
-              activePageId: item.pages[item.activePageIndex]?.pageId,
-              pagePinned: item.pagePinned,
-              pageManualTakeover: item.pageManualTakeover,
-              pageRemainingMs: liveRemainingMs,
-              remainingDelayMs: liveDelayMs,
-              delayStarted: item.delayStarted,
-              status: item.status,
-            };
-          }
-          return {
-            runtimeInstanceId: g.runtimeInstanceId,
-            groupId: g.groupId,
-            hotspotId: g.hotspotId,
-            hostInstanceId: g.hostInstanceId,
-            visibleItemIds: g.items.filter((i) => i.status === 'visible').map((i) => i.itemId),
-            mediaTimes: normalizedMediaTimes,
-            pinnedItemId: g.pinnedItemId,
-            focusedItemId: g.focusedItemId,
-            paused: g.paused,
-            itemStates,
-          };
-        }),
-    };
+    const current = sample
+      ? serializeScene(this.project, { ...record, sample })
+      : serializeScene(this.project, record, mediaTimes, mediaStates);
+    return this.includeMainScene(current);
+  }
+
+  private includeMainScene(current: RecoverySnapshot): RecoverySnapshot {
+    const main = this.returnPoint;
+    if (!main || main.state.live.instanceId === current.instanceId) return current;
+    return { ...serializeScene(this.project, main), reference: current };
   }
 
   private restoreSnapshot(snapshot: RecoverySnapshot, pauseOnRestore?: boolean): void {
+    if (this.requireStageAck) {
+      const parsed = RecoverySnapshotSchema.safeParse(snapshot);
+      if (!parsed.success || !snapshotMatches(this.project, parsed.data)) {
+        this.protect('black', '恢复记录与当前工程或素材不符，未应用旧记录');
+        return;
+      }
+      snapshot = parsed.data;
+    }
+    this.nextEpoch();
+    this.queued = this.rollback = this.returnPoint = this.confirmed = undefined;
+    this.needsReconstruction = false;
+    this.mediaFault = this.retry = undefined;
     this.closeAllGroupsImmediate();
+    this.clearSample();
     this.recoveryHoldTargetPaused.clear();
-    // Default safe hold: pause media & timers until speaker explicitly clicks Resume unless pauseOnRestore === false
-    const holdOnRestore = pauseOnRestore ?? true;
+    // 正式放映重启一律等待人工核准。无观众的旧调用仍支持显式直接恢复。
+    const holdOnRestore = this.requireStageAck || (pauseOnRestore ?? true);
+    const black = snapshot.mode === 'black' || snapshot.reference?.mode === 'black';
+    this.state.live = {
+      mode: holdOnRestore ? black ? 'black' : 'hold' : 'live',
+      epoch: this.state.live.epoch, instanceId: createId('stage'),
+    };
+    this.state.mainTransitionKey = snapshot.mainTransitionKey ?? this.state.mainTransitionKey + 1;
+    this.state.showAudienceHotspotHints = Boolean(snapshot.showAudienceHotspotHints);
+    this.state.restoredAnimationStates = structuredClone(snapshot.animationStates);
+    this.state.restoredInk = snapshot.ink;
     this.state.awaitingRecoveryResume = holdOnRestore;
     if (snapshot.currentMainSceneId && this.project.scenes[snapshot.currentMainSceneId]) {
       this.state.currentMainSceneId = snapshot.currentMainSceneId;
@@ -313,6 +729,7 @@ export class PlaybackEngine {
       for (const [k, v] of Object.entries(snapshot.mediaStates)) {
         if (typeof v?.currentTime === 'number' && Number.isFinite(v.currentTime) && v.currentTime >= 0) {
           restoredMedia[k] = {
+            ...v,
             currentTime: v.currentTime,
             paused: Boolean(v.paused),
             ended: Boolean(v.ended),
@@ -327,9 +744,6 @@ export class PlaybackEngine {
         }
       }
     }
-    this.state.restoredMediaStates =
-      Object.keys(restoredMedia).length > 0 ? restoredMedia : undefined;
-
     for (const saved of snapshot.activeGroups) {
       const groupDef = this.project.popupGroups[saved.groupId];
       if (!groupDef) continue;
@@ -337,7 +751,7 @@ export class PlaybackEngine {
         saved.groupId,
         saved.hotspotId,
         saved.hostInstanceId,
-        undefined,
+        saved.originRect,
         true,
         saved.runtimeInstanceId
       );
@@ -349,6 +763,7 @@ export class PlaybackEngine {
         instance.paused = targetPausedAfterResume;
       }
       instance.pinnedItemId = saved.pinnedItemId ?? null;
+      instance.retained = Boolean(saved.retained);
       for (const itemState of instance.items) {
         const savedItem = saved.itemStates?.[itemState.itemId];
         if (savedItem && itemState.pages.length > 0) {
@@ -359,6 +774,10 @@ export class PlaybackEngine {
           }
           restoredIdx = Math.max(0, Math.min(itemState.pages.length - 1, restoredIdx));
           itemState.activePageIndex = restoredIdx;
+          itemState.pageTransitionKey = savedItem.pageTransitionKey ?? itemState.pageTransitionKey;
+          itemState.mediaRunId = savedItem.mediaRunId ?? itemState.mediaRunId;
+          itemState.zOrder = savedItem.zOrder ?? itemState.zOrder;
+          this.zOrderCounter = Math.max(this.zOrderCounter, itemState.zOrder + 1);
           itemState.sceneId = itemState.pages[restoredIdx].sceneId;
           const auto = groupDef.items.find(d => d.itemId === itemState.itemId)?.pageSwitchMode === 'auto';
           const hasNext = auto && restoredIdx < itemState.pages.length - 1;
@@ -452,13 +871,14 @@ export class PlaybackEngine {
         if (stageHasMedia) break;
       }
     }
-    this.state.recoveryMediaMode = !stageHasMedia
-      ? 'none'
-      : this.state.restoredMediaStates
-        ? 'exact'
-        : 'fallback-start';
-
-    this.recomputeAndEmit();
+    if (this.requireStageAck) dropInactivePageMedia(this.project, this.state, restoredMedia);
+    this.state.restoredMediaStates = Object.keys(restoredMedia).length > 0 ? restoredMedia : undefined;
+    this.sample = readSample(this.project, this.state, {
+      mediaStates: restoredMedia, animationStates: snapshot.animationStates, ink: snapshot.ink,
+    });
+    this.state.recoveryMediaMode = !this.sample ? 'fallback-start' : stageHasMedia ? 'exact' : 'none';
+    if (this.requireStageAck) this.waitFor('restoring');
+    else this.recomputeAndEmit();
   }
 
   private resumeFromRecovery(): void {
@@ -487,13 +907,15 @@ export class PlaybackEngine {
     this.recomputeAndEmit();
   }
 
-  private navigateMainDelta(delta: number): void {
+  private mainStep(delta: number): string | undefined {
     const order = this.project.mainOrder;
-    if (order.length === 0) return;
     const idx = this.state.currentMainSceneId ? order.indexOf(this.state.currentMainSceneId) : 0;
-    const nextIdx = idx + delta;
-    if (nextIdx < 0 || nextIdx >= order.length) return;
-    this.navigateToMain(order[nextIdx], delta < 0 ? -1 : 1);
+    return order[idx + delta];
+  }
+
+  private navigateMainDelta(delta: number): void {
+    const target = this.mainStep(delta);
+    if (target) this.navigateToMain(target, delta < 0 ? -1 : 1);
   }
 
   private retireItem(group: RuntimeGroupInstance, item: RuntimePopupItemState): void {
@@ -507,9 +929,11 @@ export class PlaybackEngine {
   }
 
   private navigateToMain(targetSceneId: string, explicitDirection?: 1 | -1): void {
-    if (targetSceneId === this.state.currentMainSceneId) return;
-    this.state.restoredMediaStates = undefined;
-    this.state.recoveryMediaMode = 'none';
+    if (targetSceneId === this.state.currentMainSceneId || !this.project.scenes[targetSceneId] || this.exiting) return;
+    this.freezeClocks();
+    this.rollback = this.checkpoint();
+    this.nextEpoch(true);
+    this.state.live.closingForNavigation = true;
     const myNavEpoch = ++this.navEpoch;
     const order = this.project.mainOrder;
     const curIdx = this.state.currentMainSceneId ? order.indexOf(this.state.currentMainSceneId) : -1;
@@ -537,7 +961,11 @@ export class PlaybackEngine {
             this.retireItem(group, st);
           } else if ((st.status === 'visible' || st.status === 'entering') && !itemDef?.retainAcrossPages) {
             this.cancelPageTimer(group.runtimeInstanceId, st.itemId);
-            this.closeDescendantsHostedOnItem(group.runtimeInstanceId, st.itemId);
+            for (const child of this.state.activeGroups) {
+              if (child.hostInstanceId !== `${group.runtimeInstanceId}:${st.itemId}`) continue;
+              toCloseIds.add(child.runtimeInstanceId);
+              for (const nested of this.collectDescendants(child.runtimeInstanceId)) toCloseIds.add(nested.runtimeInstanceId);
+            }
             st.status = 'exiting';
             st.exitDelayMs = 0;
             exitingIds.add(st.itemId);
@@ -572,10 +1000,17 @@ export class PlaybackEngine {
       }
     }
 
+    const publish = () => {
+      this.clearSample();
+      this.state.currentMainSceneId = targetSceneId;
+      this.state.mainTransitionDirection = direction;
+      this.state.mainTransitionKey++;
+      this.state.live.closingForNavigation = undefined;
+      this.waitFor('navigate');
+    };
     if (toCloseIds.size > 0 || partialCleanups.length > 0) {
-      this.recomputeAndEmit();
       const ct = setTimeout(() => {
-        this.closeTimers.delete(ct);
+        if (!this.closeTimers.delete(ct)) return;
         this.state.activeGroups = this.state.activeGroups.filter((g) => !toCloseIds.has(g.runtimeInstanceId));
         for (const pc of partialCleanups) {
           const g = this.state.activeGroups.find((x) => x.runtimeInstanceId === pc.runtimeInstanceId);
@@ -585,20 +1020,11 @@ export class PlaybackEngine {
             }
           }
         }
-        if (this.navEpoch === myNavEpoch) {
-          this.state.currentMainSceneId = targetSceneId;
-          this.state.mainTransitionDirection = direction;
-          this.state.mainTransitionKey += 1;
-        }
-        this.recomputeAndEmit();
+        if (this.navEpoch === myNavEpoch) publish();
       }, 240);
       this.closeTimers.add(ct);
-    } else {
-      this.state.currentMainSceneId = targetSceneId;
-      this.state.mainTransitionDirection = direction;
-      this.state.mainTransitionKey += 1;
       this.recomputeAndEmit();
-    }
+    } else publish();
   }
 
   private triggerHotspot(
@@ -608,6 +1034,13 @@ export class PlaybackEngine {
   ): void {
     const hs = this.project.hotspots[hotspotId];
     if (!hs || hs.disabled) return;
+    if (this.requireStageAck) {
+      const [groupId, itemId] = hostInstanceId.split(':');
+      const host = this.state.activeGroups.find(g => !g.closing && g.runtimeInstanceId === groupId);
+      const sceneId = hostInstanceId === 'main' ? this.state.currentMainSceneId
+        : host?.items.find(item => item.itemId === itemId && item.status === 'visible')?.sceneId;
+      if (sceneId !== hs.hostSceneId) return;
+    }
 
     if (hs.action.type === 'nav-next' || hs.action.type === 'nav-prev') {
       if (hostInstanceId !== 'main') {
@@ -816,7 +1249,7 @@ export class PlaybackEngine {
     explicitDelayMs?: number
   ): void {
     this.cancelPageTimer(group.runtimeInstanceId, itemState.itemId);
-    if (this.state.awaitingRecoveryResume) return;
+    if (this.locked) return;
     if (group.closing || itemState.status !== 'visible') return;
     if (itemDef.pageSwitchMode !== 'auto' || itemState.activePageIndex >= itemState.pages.length - 1) {
       itemState.pageRemainingMs = 0;
@@ -835,6 +1268,7 @@ export class PlaybackEngine {
     const epoch = group.activationEpoch;
 
     const handle = setTimeout(() => {
+      if (this.pageTimers.get(key)?.handle !== handle || this.locked) return;
       this.pageTimers.delete(key);
       const curGroup = this.state.activeGroups.find(
         (g) => g.runtimeInstanceId === group.runtimeInstanceId && g.activationEpoch === epoch
@@ -986,6 +1420,7 @@ export class PlaybackEngine {
     const directChildren = this.state.activeGroups.filter(
       (g) => !g.closing && g.hostInstanceId === hostKey
     );
+    if (directChildren.length) this.rollback ??= this.checkpoint();
     for (const child of directChildren) {
       const def = this.project.popupGroups[child.groupId];
       const retainIds = new Set(
@@ -1017,7 +1452,7 @@ export class PlaybackEngine {
       }
       const childId = child.runtimeInstanceId;
       const ct = setTimeout(() => {
-        this.closeTimers.delete(ct);
+        if (!this.closeTimers.delete(ct)) return;
         const cur = this.state.activeGroups.find((g) => g.runtimeInstanceId === childId);
         if (!cur || cur.closing) return;
         for (const it of cur.items) {
@@ -1089,6 +1524,7 @@ export class PlaybackEngine {
     const target = group.items.find((i) => i.itemId === itemId);
     if (!target || target.status !== 'visible') return;
 
+    this.rollback ??= this.checkpoint();
     // Close any child popup groups hosted inside this window
     const hostKey = `${runtimeInstanceId}:${itemId}`;
     for (const child of this.state.activeGroups) {
@@ -1123,10 +1559,8 @@ export class PlaybackEngine {
       group.focusedItemId = fallback?.itemId ?? null;
     }
 
-    this.recomputeAndEmit();
-
     const ct = setTimeout(() => {
-      this.closeTimers.delete(ct);
+      if (!this.closeTimers.delete(ct)) return;
       const curGroup = this.state.activeGroups.find((g) => g.runtimeInstanceId === runtimeInstanceId);
       if (!curGroup || curGroup.closing) return;
       const item = curGroup.items.find((i) => i.itemId === itemId);
@@ -1144,6 +1578,7 @@ export class PlaybackEngine {
       this.recomputeAndEmit();
     }, CLOSE_ANIMATION_MS);
     this.closeTimers.add(ct);
+    this.recomputeAndEmit();
   }
 
   private startDelayTimer(
@@ -1154,7 +1589,7 @@ export class PlaybackEngine {
   ): void {
     const key = `${group.runtimeInstanceId}:${itemState.itemId}`;
     // 固定和恢复不能提前启动以另一窗出场为起点的倒计时。已启动的任务即使前窗关闭仍保留余时。
-    if (this.timers.has(key)) return;
+    if (this.locked || this.timers.has(key)) return;
     if (itemDef.cue.base === 'prevItem' && !itemState.delayStarted &&
         !group.items.some(st => st.itemId === itemDef.cue.baseItemId && st.status === 'visible')) return;
     itemState.delayStarted = true;
@@ -1162,6 +1597,7 @@ export class PlaybackEngine {
     const epoch = group.activationEpoch;
     const safeDelay = Math.max(0, delayMs);
     const handle = setTimeout(() => {
+      if (this.timers.get(key)?.handle !== handle || this.locked) return;
       this.timers.delete(key);
       const currentGroup = this.state.activeGroups.find(
         (g) => g.runtimeInstanceId === group.runtimeInstanceId && g.activationEpoch === epoch
@@ -1396,6 +1832,7 @@ export class PlaybackEngine {
     const root = this.state.activeGroups.find((g) => g.runtimeInstanceId === runtimeInstanceId);
     if (!root || root.closing) return;
 
+    this.rollback ??= this.checkpoint();
     const descendants = this.collectDescendants(runtimeInstanceId);
     const allTargets = [root, ...descendants];
     const maxDepth = Math.max(...allTargets.map((g) => g.depth));
@@ -1414,24 +1851,24 @@ export class PlaybackEngine {
       }
     }
 
-    this.recomputeAndEmit();
-
     const maxExitDelay = Math.max(
       0,
       ...allTargets.flatMap((g) => g.items.map((it) => it.exitDelayMs ?? 0))
     );
     const targetIds = new Set(allTargets.map((g) => g.runtimeInstanceId));
     const ct = setTimeout(() => {
-      this.closeTimers.delete(ct);
+      if (!this.closeTimers.delete(ct)) return;
       this.state.activeGroups = this.state.activeGroups.filter((g) => !targetIds.has(g.runtimeInstanceId));
       this.recomputeAndEmit();
     }, maxExitDelay + CLOSE_ANIMATION_MS);
     this.closeTimers.add(ct);
+    this.recomputeAndEmit();
   }
 
   private closeAllGroups(): void {
     const active = this.state.activeGroups.filter((g) => !g.closing);
     if (active.length === 0) return;
+    this.rollback ??= this.checkpoint();
 
     const maxDepth = Math.max(...active.map((g) => g.depth));
     const stepMs = maxDepth > 3 ? Math.max(25, Math.floor(120 / maxDepth)) : STAGGER_STEP_MS;
@@ -1451,25 +1888,19 @@ export class PlaybackEngine {
       }
     }
 
-    this.recomputeAndEmit();
-
     const closingIds = new Set(active.map((g) => g.runtimeInstanceId));
     const ct = setTimeout(() => {
-      this.closeTimers.delete(ct);
+      if (!this.closeTimers.delete(ct)) return;
       this.state.activeGroups = this.state.activeGroups.filter((g) => !closingIds.has(g.runtimeInstanceId));
       this.recomputeAndEmit();
     }, maxExitDelay + CLOSE_ANIMATION_MS);
     this.closeTimers.add(ct);
+    this.recomputeAndEmit();
   }
 
   private closeAllGroupsImmediate(): void {
     ++this.navEpoch;
-    for (const timer of this.closeTimers) clearTimeout(timer);
-    this.closeTimers.clear();
-    for (const t of this.timers.values()) clearTimeout(t.handle);
-    this.timers.clear();
-    for (const pt of this.pageTimers.values()) clearTimeout(pt.handle);
-    this.pageTimers.clear();
+    this.clearClocks();
     this.state.activeGroups = [];
   }
 
@@ -1531,7 +1962,7 @@ export class PlaybackEngine {
     let topmostGlassGroupId: string | null = null;
     let visibleWindowCount = 0;
 
-    if (this.state.awaitingRecoveryResume) {
+    if (this.locked) {
       pausedLayers.add('main');
     }
 
@@ -1553,7 +1984,7 @@ export class PlaybackEngine {
         }
         if (st.status !== 'visible') continue;
         visibleWindowCount += 1;
-        if (this.state.awaitingRecoveryResume) {
+        if (this.locked) {
           pausedLayers.add(`${g.runtimeInstanceId}:${st.itemId}`);
         }
         const itemDef = def.items.find((d) => d.itemId === st.itemId);
@@ -1583,9 +2014,16 @@ export class PlaybackEngine {
     this.state.showGlobalCloseAll = visibleWindowCount >= 2;
     this.state.version += 1;
 
+    const idle = !this.state.live.pending && !this.state.live.closingForNavigation && !this.exiting;
+    if (idle) this.rollback = undefined;
     const snapshot = this.getState();
     for (const listener of this.listeners) {
       listener(snapshot);
+    }
+    if (idle && this.queued && this.state.version === snapshot.version) {
+      const queued = this.queued;
+      this.queued = undefined;
+      this.dispatch(queued);
     }
   }
 }

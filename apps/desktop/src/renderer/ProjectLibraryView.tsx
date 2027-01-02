@@ -6,7 +6,6 @@ import {
   FolderOpen,
   Layers,
   Moon,
-  Play,
   Plus,
   Search,
   Sparkles,
@@ -14,7 +13,7 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import { SlideRenderer, deckStageIcon } from '@deckstage/ui';
+import { SlideRenderer, deckStageIconForTheme } from '@deckstage/ui';
 import type { ProjectLibraryEntry, RecoveryCandidate, RecoveryInfo } from '../shared/ipc.js';
 
 export interface ProjectLibraryViewProps {
@@ -138,7 +137,7 @@ export const ProjectLibraryView: React.FC<ProjectLibraryViewProps> = ({
       {/* Topbar */}
       <header className="ds-topbar" style={{ justifyContent: 'space-between', padding: '0 24px' }}>
         <div className="ds-topbar-brand">
-          <img src={deckStageIcon} width={25} height={25} alt="" />
+          <img src={deckStageIconForTheme(theme)} width={25} height={25} alt="" />
           <span style={{ fontSize: 15, fontWeight: 700, letterSpacing: '-0.02em' }}>DeckStage</span>
           <span
             style={{
@@ -162,7 +161,7 @@ export const ProjectLibraryView: React.FC<ProjectLibraryViewProps> = ({
               marginLeft: 6,
             }}
           >
-            {typeof __DECKSTAGE_BUILD_STAMP__ !== 'undefined' ? __DECKSTAGE_BUILD_STAMP__ : 'v1.7.0-rc.3'}
+            {typeof __DECKSTAGE_BUILD_STAMP__ !== 'undefined' ? __DECKSTAGE_BUILD_STAMP__ : 'v1.8.0-rc.1'}
           </span>
         </div>
 
@@ -312,6 +311,9 @@ export const ProjectLibraryView: React.FC<ProjectLibraryViewProps> = ({
                       {liveCandidate.playbackSnapshot?.activeGroups?.length
                         ? ` · 含 ${liveCandidate.playbackSnapshot.activeGroups.length} 组活动弹窗`
                         : ''}
+                      {liveCandidate.playbackSnapshot?.reference ? ' · 优先恢复临时查看前的主线' : ''}
+                      {!liveCandidate.playbackSnapshot?.animationStates || !liveCandidate.playbackSnapshot?.mediaStates
+                        ? ' · 旧记录可能缺少动画步骤或媒体进度' : ''}
                       {' · '}保存时间：{new Date(liveCandidate.savedAt).toLocaleString('zh-CN')}
                     </div>
                   </div>
@@ -322,17 +324,9 @@ export const ProjectLibraryView: React.FC<ProjectLibraryViewProps> = ({
                     </button>
                     <button
                       type="button"
-                      className="ds-btn"
-                      onClick={() => onResumeLiveShow(liveCandidate, false)}
-                      title="恢复后立即播放音视频与自动计时"
-                    >
-                      <Play size={13} /> 直接续播
-                    </button>
-                    <button
-                      type="button"
                       className="ds-btn ds-btn-primary"
                       onClick={() => onResumeLiveShow(liveCandidate, true)}
-                      title="默认安全模式：先停在保存位置，待讲者点击「继续」再恢复声音与调度"
+                      title="恢复后先停在保存位置，待操作员核准后继续"
                     >
                       恢复现场（暂停待继续）
                     </button>

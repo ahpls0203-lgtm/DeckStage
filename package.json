@@ -15,6 +15,8 @@
     "test:contracts": "vitest run tests/shared-playback-contract.test.ts",
     "test:web": "node scripts/offline/web.test.mjs",
     "icons": "node apps/desktop/scripts/make-icons.mjs",
+    "test:venue": "node scripts/offline/venue.test.mjs",
+    "test:venue:all": "python3 -IB scripts/offline/verify-venue.py",
     "test:presenter": "node scripts/offline/presenter.test.mjs",
     "test:e2e": "node scripts/e2e/run-packaged-e2e.mjs",
     "test:stress": "node scripts/e2e/run-stress-baseline.mjs",

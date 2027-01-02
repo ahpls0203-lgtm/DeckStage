@@ -10,6 +10,7 @@ import { geometry } from '../fidelity/surface.mjs';
 import { createSyntheticPptx } from '../e2e/make-synthetic-fixtures.mjs';
 import { openEditor,preview,confirm,save } from '../source-update/ui.mjs';
 import storage from '../storage/session.cjs';
+import { deckStageIcon, deckStageIconForTheme } from '../../packages/ui/src/brand.ts';
 
 const rect={x:.13,y:.16,width:.44,height:.49};
 const local={x:.63,y:.2,width:.29,height:.38};
@@ -46,10 +47,25 @@ with zipfile.ZipFile('seed.pptx') as src:
     await geometry(page,1440,900);
     const {version}=JSON.parse(fs.readFileSync(new URL('../../apps/desktop/package.json',import.meta.url),'utf8'));
     await page.getByText('v'+version+' ·').waitFor();
-    const icon=await page.locator('img[src^="data:image/svg+xml,"]').first().getAttribute('src');
+    const brand=page.locator('.ds-topbar-brand img');
+    const verifyThemes=async()=>{
+      const theme=await page.locator('html').getAttribute('data-theme');
+      assert.ok(['light','dark'].includes(theme));
+      for (const expected of [theme,theme==='dark'?'light':'dark',theme]) {
+        if (await page.locator('html').getAttribute('data-theme')!==expected) {
+          await page.locator('.ds-topbar button[title^="切换"][title$="主题"]').click();
+        }
+        await page.locator('html[data-theme="'+expected+'"]').waitFor({state:'attached'});
+        await brand.evaluate(img=>img.decode());
+        assert.equal(await brand.getAttribute('src'),deckStageIconForTheme(expected));
+      }
+    };
+    assert.equal(deckStageIconForTheme('light'),deckStageIcon);
+    assert.notEqual(deckStageIconForTheme('dark'),deckStageIcon);
+    await verifyThemes();
     const folder=path.join(dist,'brand');
     const size=await ui.app.evaluate(({nativeImage},file)=>nativeImage.createFromPath(file).getSize(),path.join(folder,'deckstage.png'));
-    assert.deepEqual(size,{width:1024,height:1024});
+    assert.deepEqual(size,{width:2048,height:2048});
     const {createRequire}=await import('node:module');
     const api=createRequire(createRequire(desktop.resolve('electron-builder')).resolve('app-builder-lib'))('resedit');
     const hook=desktop(path.join(folder,'after-pack.cjs'));
@@ -59,13 +75,13 @@ with zipfile.ZipFile('seed.pptx') as src:
     const ico=fs.readFileSync(path.join(folder,'deckstage.ico'));
     const pe=hook.stamp(api,hook.stamp(api,Buffer.from(seed.generate()),ico),ico);
     const entries=api.NtExecutableResource.from(api.NtExecutable.from(pe)).entries;
-    assert.equal(entries.filter(e=>e.type===3).length,7);
+    const sizes=[16,20,24,32,40,48,64,96,128,256];
+    assert.deepEqual(api.Data.IconFile.from(ico).icons.map(i=>i.data.width),sizes);
+    assert.equal(entries.filter(e=>e.type===3).length,sizes.length);
     assert.ok(entries.some(e=>e.type==='INTEGRITY'));
     await openEditor(ui,doc);
-    const brand=page.locator('.ds-topbar-brand img');
-    await brand.evaluate(img=>img.decode());
-    assert.equal(await brand.getAttribute('src'),icon);
-    log('桌面图标',{version,size,frames:7});
+    await verifyThemes();
+    log('桌面图标',{version,size,sizes,sections:['项目库','编辑工作台']});
     const stage=page.getByTestId('studio-stage-box'), box=stage.locator('.ds-stage-trigger-box[data-hotspot-id="follow"]');
     await box.click();
     await ui.button('跟随元素').click();
@@ -114,10 +130,15 @@ test('讲者与观众双窗独立计时、真稿缩放及按键隔离',async()=>
   await withApp(dir,async ui=>{
     // 只替换隔离进程的显示器清单，生产主进程自己建窗、分配角色和发送状态。
     await ui.app.evaluate(({screen})=>{
-      const main=screen.getPrimaryDisplay();
-      screen.getAllDisplays=()=>[main,{...main,id:main.id+1,bounds:{...main.bounds,x:main.bounds.x+main.bounds.width}}];
+      // 隐藏的观众全屏仍需真实刷新源，模拟的操作屏放在主屏左侧。
+      const target=screen.getPrimaryDisplay(), x=target.bounds.x-target.bounds.width;
+      const main={...target,id:target.id+101,bounds:{...target.bounds,x},workArea:{...target.workArea,x}};
+      screen.getPrimaryDisplay=()=>main;
+      screen.getAllDisplays=()=>[main,target];
     });
     const audience=await present(ui,doc);
+    // 给隐藏的观众窗建立与网页对照相同的画面网格。
+    await geometry(audience,1280,720);
     const speaker=ui.app.windows().find(w=>w.url().endsWith('?role=presenter'));
     assert.ok(speaker);
     speaker.setDefaultTimeout(5200);
@@ -153,10 +174,10 @@ test('讲者与观众双窗独立计时、真稿缩放及按键隔离',async()=>
     assert.deepEqual([await readClock(first),await readClock(wait)],frozen);
     log('讲者缩放实窗',{grids,frozen});
     await panel.getByRole('button',{name:'继续'}).click();
-    await panel.getByText(/出场倒计时/).waitFor();
+    await wait.getByText(/出场倒计时/).waitFor();
     await speaker.waitForTimeout(460);
     const resumed=await readClock(wait);
-    assert.ok(resumed<frozen[1]&&resumed>frozen[1]-1.5);
+    assert.ok(resumed<frozen[1]&&resumed>frozen[1]-1.5,JSON.stringify({frozen,resumed}));
     assert.equal(await readClock(first),frozen[0]);
     assert.equal(await square.getAttribute('data-pinned'),'false');
     await panel.getByRole('button',{name:'暂停'}).click();

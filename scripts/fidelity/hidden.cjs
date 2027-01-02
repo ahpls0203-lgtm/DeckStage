@@ -3,9 +3,21 @@ const fs = require('node:fs');
 const path = require('node:path');
 const entry = path.resolve(__dirname, '../p0/isolated.cjs');
 
+const appEntry = path.resolve(__dirname, '../../apps/desktop/dist/main/index.cjs');
+
 function protect() {
-  const dir = fs.realpathSync(process.cwd());
-  if (dir !== process.env.DS_CASE || !fs.existsSync(path.join(dir, '.ds-p0-test'))) {
+  const e2e = process.env.DS_HIDDEN_ENTRY === 'e2e';
+  const dir = fs.realpathSync(e2e ? process.env.DS_STORAGE_RUN : process.cwd());
+  if (e2e) {
+    // 只接受受管的本仓开发构建和本轮临时资料。正式应用及原有资料不在此入口启动。
+    require('../storage/session.cjs').guard();
+    const arg = process.argv.find(v => v.startsWith('--user-data-dir='));
+    const profile = arg && fs.realpathSync(arg.slice('--user-data-dir='.length));
+    if (!profile?.startsWith(dir + path.sep) || path.basename(profile) !== 'profile' ||
+        process.env.DECKSTAGE_E2E !== '1' || process.env.DS_STORAGE_DAILY !== '1') {
+      throw Error('端到端测试必须使用本轮资料区');
+    }
+  } else if (dir !== process.env.DS_CASE || !fs.existsSync(path.join(dir, '.ds-p0-test'))) {
     throw Error('只允许在一次性测试资料区运行');
   }
   const electron = require('electron');
@@ -62,10 +74,10 @@ function protect() {
   if (require('electron').BrowserWindow !== HiddenWindow) throw Error('隐藏窗口外壳未生效');
 }
 
-if (process.versions.electron && process.type === 'browser' && process.env.DS_CASE) {
+if (process.versions.electron && process.type === 'browser' && (process.env.DS_CASE || process.env.DS_HIDDEN_ENTRY === 'e2e')) {
   try {
     protect();
-    if (process.argv.includes(__filename)) require(entry);
+    if (process.argv.includes(__filename)) require(process.env.DS_HIDDEN_ENTRY === 'e2e' ? appEntry : entry);
   } catch (e) {
     console.error(e);
     require('electron').app.exit(84);
@@ -75,6 +87,10 @@ if (process.versions.electron && process.type === 'browser' && process.env.DS_CA
   const { _electron } = require('playwright-core');
   const launch = _electron.launch.bind(_electron);
   _electron.launch = options => {
+    if (options.args?.[0] === appEntry && options.env?.DECKSTAGE_E2E === '1' && process.env.DS_STORAGE_RUN) {
+      return launch({ ...options, args: [__filename, ...options.args.slice(1),'--mute-audio','--disable-background-networking'],
+        env: { ...options.env, DS_HIDDEN_ENTRY: 'e2e' } });
+    }
     if (options.args?.[0] !== entry || !options.env?.DS_CASE) throw Error('仅支持项目隔离入口');
     return launch({ ...options, args: [__filename, ...options.args.slice(1)] });
   };

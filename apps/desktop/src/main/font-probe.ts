@@ -85,14 +85,16 @@ export const probeFonts: FontProbe = async (names, project) => {
   }
 };
 
-export function confirmFonts(action: '放映' | '导出', owner?: Electron.BrowserWindow): ConfirmFonts {
+export function confirmFonts(action: '放映' | '导出', owner?: Electron.BrowserWindow, publicOutput = false): ConfirmFonts {
   const accepted = new Set<string>();
   return async warnings => {
     const lines = [...new Set(warnings.map(d => d.message))].filter(m => !accepted.has(m));
     if (!lines.length) return true;
     const options: Electron.MessageBoxOptions = {
       type: 'warning', title: '确认字体回退', message: '部分文字可能改变字形、换行或位置，是否继续' + action + '？',
-      detail: lines.join('\n'), buttons: ['取消', '确认并继续' + action], cancelId: 0, defaultId: 0, noLink: true,
+      detail: publicOutput
+        ? '有 ' + lines.length + ' 项字体需要替代。请在彩排时核对原稿字体和版式。'
+        : lines.join('\n'), buttons: ['取消', '确认并继续' + action], cancelId: 0, defaultId: 0, noLink: true,
     };
     const answer = owner ? await dialog.showMessageBox(owner, options) : await dialog.showMessageBox(options);
     if (answer.response !== 1) return false;

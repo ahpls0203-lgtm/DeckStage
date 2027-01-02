@@ -428,6 +428,12 @@ class Audit:
                     self.flags['产品-同相直显差异'] += 1
                 self.comparisons.append(dict(route=[start, target], color=color, trial=n, lane=lane, phase=phase,
                                              width=width, plan=t, scores=scores))
+                if scores is None:
+                    # 跨版本裸图不一致仍禁止合并计分。另存本版相对同一窗口组直显的原始差值。
+                    local = self.pool.compare(old_ref, new, direct, width)
+                    self.comparisons[-1]['sameRun'] = dict(
+                        different=local['current'], peak=local['peak'],
+                        referenceDelta=local['old'], referencePeak=self.pool.compare(new, old_ref, direct, width)['peak'])
         for values in self.variants.values():
             if frames_differ(values):
                 self.flags['裸图-同色同网格不唯一'] += 1

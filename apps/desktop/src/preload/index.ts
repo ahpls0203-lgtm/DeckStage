@@ -1,9 +1,21 @@
+import './rehearsal.js';
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { DeckStageBridge } from '../shared/ipc.js';
 import type { PlaybackCommand, StagePlaybackState } from '@deckstage/playback';
 
 const api: DeckStageBridge = {
   getWindowBootstrap: () => ipcRenderer.invoke('deckstage:get-bootstrap'),
+  outputAction: action => ipcRenderer.invoke('deckstage:output', action),
+  onOutputChange: cb => {
+    const handler = (_e: Electron.IpcRendererEvent, state: Parameters<typeof cb>[0]) => cb(state);
+    ipcRenderer.on('deckstage:output-change', handler);
+    return () => ipcRenderer.removeListener('deckstage:output-change', handler);
+  },
+  onRequestEnd: cb => {
+    const handler = () => cb();
+    ipcRenderer.on('deckstage:request-end', handler);
+    return () => ipcRenderer.removeListener('deckstage:request-end', handler);
+  },
   setThemePreference: (theme: 'light' | 'dark') =>
     ipcRenderer.invoke('deckstage:set-theme-preference', theme),
   getPathForFile: (file: File) => {
@@ -46,8 +58,30 @@ const api: DeckStageBridge = {
   publishOfflineBundle: (project) => ipcRenderer.invoke('deckstage:publish-offline-bundle', project),
   publishLightHtml: (project) => ipcRenderer.invoke('deckstage:publish-light-html', project),
   publishWebBundle: (project, format) => ipcRenderer.invoke('deckstage:publish-web', project, format),
-  startPresentation: (project, startSceneId, restoreSnapshot, pauseOnRestore, context, requestId) =>
-    ipcRenderer.invoke('deckstage:start-presentation', project, startSceneId, restoreSnapshot, pauseOnRestore, context, requestId),
+  startPresentation: (project, startSceneId, restoreSnapshot, pauseOnRestore, context, requestId) => {
+    const request = ipcRenderer.invoke('deckstage:start-presentation', project, startSceneId, restoreSnapshot,
+      pauseOnRestore, context, requestId);
+    try {
+      // 工作台转隐前并行唤起声音服务。恢复现场须等人工放行，不在这里预取。
+      if (restoreSnapshot || document.visibilityState !== 'visible' || document.readyState === 'loading' ||
+          !document.defaultView || new URLSearchParams(location.search).get('role') !== 'studio') return request;
+      const id = startSceneId ?? project.homeSceneId ?? project.mainOrder[0];
+      const scene = project.scenes[id];
+      const source = scene && project.sources[scene.sourceId];
+      if (source?.originalPath && scene.mediaSlots.some(slot => {
+        const sound = scene.mediaSound?.[slot.slotId];
+        const asset = source.assets[slot.assetId];
+        return slot.autoPlay && !(sound?.muted ?? slot.muted) && (sound?.volume ?? slot.volume) > 0 &&
+          asset?.assetId === slot.assetId && asset.partPath === slot.partPath && asset.uncompressedSize > 0 &&
+          asset.mimeType.startsWith(slot.kind + '/') && (!slot.codecWarning || asset.optimizedFilePath) &&
+          asset.optimizedProof?.audioTracks !== 0;
+      })) {
+        // 不读取设备详情，不等待返回。观众窗仍独立检查当前输出和设备变化。
+        void navigator.mediaDevices?.enumerateDevices?.().catch(() => undefined);
+      }
+    } catch { /* 页面关闭或系统拒绝时，沿用已发出的放映请求及其取消路径。 */ }
+    return request;
+  },
   cancelPresentationStart: requestId => ipcRenderer.invoke('deckstage:cancel-start', requestId),
   onRecoveryError: cb => {
     const handler = (_event: Electron.IpcRendererEvent, message: string) => cb(message);

@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { LocalAssetServer } from '../packages/assets/src/index.js';
+import { LocalAssetServer, buildMediaAssetManifest, indexPptxZip } from '../packages/assets/src/index.js';
 import { importPptxFile } from '../packages/pptx/src/index.js';
 import {
   applySourceUpdatePlan,
@@ -387,6 +387,28 @@ describe('DeckStage Full-Spectrum Stability & Stress Suite', () => {
     ]);
   });
 
+  it('结构副本已就绪也不能发布校验失败的原稿，更换原件后重新导入不带旧状态', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ds-verify-'));
+    tempDirs.push(dir);
+    const filePath = path.join(dir, '演示.pptx');
+    generateSyntheticPptx({ outPath: filePath, slideCount: 2, videosPerSlide: 1 });
+    const good = fs.readFileSync(filePath), damaged = Buffer.from(good);
+    const offset = damaged.indexOf('ftypisom');
+    expect(offset).toBeGreaterThan(0);
+    damaged[offset] ^= 1;
+    fs.writeFileSync(filePath, damaged);
+    const assetServer = new LocalAssetServer(dir);
+    const register = vi.spyOn(assetServer, 'registerAssets'), steps: number[] = [];
+    const run = () => importPptxFile({ filePath, assetServer, onProgress: (_, pct) => steps.push(pct) });
+    await expect(run()).rejects.toThrow(/媒体原流校验失败/);
+    expect(steps).not.toContain(100);
+    expect(register).not.toHaveBeenCalled();
+    fs.writeFileSync(filePath, good);
+    const result = await run();
+    expect(result.source.packageHash).toBe(createHash('sha256').update(good).digest('hex'));
+    expect(register).toHaveBeenCalledTimes(1);
+  });
+
   it('imports a synthetic 60-slide heavy deck with 60 embedded videos & master background fast without memory spikes', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ds-stress-60-'));
     tempDirs.push(tmp);
@@ -412,6 +434,45 @@ describe('DeckStage Full-Spectrum Stability & Stress Suite', () => {
       expect(result.scenes[0].html.toLowerCase()).toContain('0b1220');
       expect(result.scenes[59].title).toContain('压测页面 60');
     } finally {
+      await server.stop();
+    }
+  });
+
+  it.each([256 * 1024, 2 * 1024 * 1024 + 17])('原生抽验 %i 字节解压只做一次，取消不留半件，不中断同源读者，摘要错误必须失败', async size => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ds-prepare-'));
+    tempDirs.push(tmp);
+    const file = path.join(tmp, 'clip.pptx'), bytes = makeFakeMp4('clip', size);
+    fs.writeFileSync(file, buildZipBuffer([{ name: 'ppt/media/clip.mp4', data: bytes, compress: true }]));
+    const [video] = Object.values(await buildMediaAssetManifest(await indexPptxZip(file), 'deck'));
+    video.sha256 = createHash('sha256').update(bytes).digest('hex');
+    const server = new LocalAssetServer(tmp);
+    await server.start();
+    server.registerAssets(file, { video, invalid: { ...video, assetId: 'invalid', sha256: '0'.repeat(64) } });
+    const cancelled = new AbortController(), writer = fs.createWriteStream;
+    const writes = vi.spyOn(fs, 'createWriteStream').mockImplementationOnce((...args) => {
+      const stream = writer(...args);
+      stream.once('open', () => cancelled.abort());
+      return stream;
+    });
+    try {
+      const cache = () => fs.readdirSync(path.join(tmp, 'media'));
+      await expect(server.prepareForDecode(video.assetId, cancelled.signal)).rejects.toMatchObject({ name: 'AbortError' });
+      expect(cache()).toEqual([]);
+      const stopOne = new AbortController();
+      const one = server.prepareForDecode(video.assetId, stopOne.signal);
+      const two = server.prepareForDecode(video.assetId);
+      stopOne.abort();
+      await expect(one).rejects.toMatchObject({ name: 'AbortError' });
+      await two;
+      expect(cache()).toHaveLength(1);
+      const response = await fetch(server.getMediaUrl(video.assetId), { headers: { Range: 'bytes=-256' } });
+      expect(response.status).toBe(206);
+      expect(Buffer.from(await response.arrayBuffer())).toEqual(bytes.subarray(-256));
+      expect(writes).toHaveBeenCalledTimes(2);
+      await expect(server.prepareForDecode('invalid')).rejects.toThrow('与确认时的原流不一致');
+      expect(cache()).toHaveLength(1);
+    } finally {
+      writes.mockRestore();
       await server.stop();
     }
   });
@@ -595,6 +656,13 @@ describe('DeckStage Full-Spectrum Stability & Stress Suite', () => {
     for (const grp of restoredSafe.getState().activeGroups) {
       expect(grp.paused).toBe(true);
     }
+
+    // 恢复核准前禁止清场。核准后仍须通过下方原有的清场及释放断言。
+    const heldGroups = restoredSafe.getState().activeGroups;
+    restoredSafe.dispatch({ type: 'close-all' });
+    vi.advanceTimersByTime(600);
+    expect(restoredSafe.getState().activeGroups).toEqual(heldGroups);
+    restoredSafe.dispatch({ type: 'resume-from-recovery' });
 
     const restoredExact = new PlaybackEngine(p);
     restoredExact.dispatch({ type: 'restore-snapshot', snapshot: snap, pauseOnRestore: false });

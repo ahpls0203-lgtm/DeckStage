@@ -120,7 +120,13 @@ export async function publishOfflineBundleDir(
     await fsp.writeFile(manifest, json, { flag: 'wx' });
     const copiedSources = Object.keys(sources).length;
     const launcherCreated = options.isPackaged && process.platform === 'win32';
-    if (launcherCreated) await copyWindowsRuntime(options.execPath, work);
+    if (launcherCreated) {
+      await copyWindowsRuntime(options.execPath, work);
+      // 只传固定参数，以启动器所在目录为准，支持离线包搬迁和中文路径。
+      const start = ['@echo off', 'setlocal DisableDelayedExpansion', 'chcp 65001 >nul',
+        'start "" "%~dp0开始放映.exe" --rehearsal', ''].join('\r\n');
+      await fsp.writeFile(path.join(work, '会前彩排.cmd'), start, 'utf8');
+    }
     // 按真实冷开入口反序列化和重建索引。校验的是拷出后的文件，绝不复用作者目录。
     const disk = DeckProjectSchema.parse(JSON.parse(await fsp.readFile(manifest, 'utf8')));
     await requireDelivery(disk, { ...options, baseDir: work, offline: true });
@@ -133,8 +139,15 @@ export async function publishOfflineBundleDir(
       launcherCreated
         ? '1. 双击本目录内的「开始放映.exe」即可零安装、全离线直接进入放映模式。请务必整包拷贝本目录，切勿只单独拷贝 exe 文件（否则会提示找不到 ffmpeg.dll）。'
         : '1. 当前在 macOS 上导出，已生成完整内容目录 show/manifest.json（未自动封装 Windows 运行时）。请将本目录内的 show/ 文件夹整份拷贝至 Windows 11 的 DeckStage 完整程序目录（与 DeckStage.exe、ffmpeg.dll、resources 等所有文件同级），切勿只单独拷贝 DeckStage.exe（缺少 ffmpeg.dll 会直接报错）。',
-      '2. 接入扩展显示器时自动开启「主屏讲者控制台 + 副屏纯净观众大屏」；单屏时直接全屏放映。',
-      '3. 快捷键：↑ / ↓（或翻页笔 PageUp / PageDown）切换主页面；Esc 优先收回顶层弹窗组，弹窗清空后再退出全屏；H 显隐热区提示点。',
+      launcherCreated
+        ? '需要试屏、试笔或试听时，先双击「会前彩排.cmd」。退出彩排后再打开「开始放映.exe」。'
+        : '在工作台的放映菜单选择「会前彩排」，或启动完整 Windows 演示包时加上参数 --rehearsal。',
+      '若上次异常中断，可在启动时恢复。先核对画面与声音，撤黑后按继续。确认结束后不再提示。',
+      '扩展显示时，操作窗只显示在本机。单屏直接放映。更换接线后请先核对大屏和音响。',
+      '方向键和 PageUp、PageDown 切换主页面。输入搜索词时只有 PageUp、PageDown 继续翻动大屏。H 切换热区提示。',
+      'F 定格或继续，B 黑屏或撤黑。撤黑后保持定格，再点继续才复播。操作搜索框时请直接点按钮。',
+      'Esc 只收起当前一层。请在操作窗中确认结束，单屏按 Ctrl+Shift+Q 后确认。',
+      '临时查看先在空间总览选页，点送到大屏后才切换。返回原现场始终回到第一次离开的位置。',
       '',
       `包含源 PPTX：${copiedSources} 份 · 优化视频副本：${copiedMedia} 个`,
     ].join('\r\n');

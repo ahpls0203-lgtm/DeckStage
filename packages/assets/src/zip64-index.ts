@@ -1,5 +1,8 @@
 import fs from 'node:fs';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID, type Hash } from 'node:crypto';
+import { Transform } from 'node:stream';
+import { createInflateRaw, crc32 } from 'node:zlib';
+import { pipeline } from 'node:stream/promises';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import yauzl from 'yauzl';
@@ -178,6 +181,40 @@ export async function buildMediaAssetManifest(
   return manifest;
 }
 
+const mediaBlock = 1024 * 1024;
+
+// 大视频沿用 yauzl 已解析的中央目录和 ZIP64 本地头偏移。把读取、解压、校验和写盘
+// 对齐到同一块大小，避免为数万个小块排队。原稿流式读取，绝不把整段视频装入内存。
+async function inflateVideo(
+  source: string, fileSize: number, entry: yauzl.Entry, temp: string, hash: Hash, signal?: AbortSignal
+) {
+  const start = await resolveLocalDataOffset(source, entry.relativeOffsetOfLocalHeader);
+  const end = start + entry.compressedSize;
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end <= start || end > fileSize) {
+    throw Error('压缩媒体的原稿区间无效：' + entry.fileName);
+  }
+  let count = 0, sum = 0;
+  const verify = new Transform({
+    highWaterMark: mediaBlock,
+    transform(block: Buffer, _encoding, done) {
+      count += block.length;
+      if (count > entry.uncompressedSize) return done(Error('解压媒体长度异常：' + entry.fileName));
+      sum = crc32(block, sum);
+      hash.update(block);
+      done(null, block);
+    },
+  });
+  signal?.throwIfAborted();
+  await pipeline(
+    fs.createReadStream(source, { start, end: end - 1, highWaterMark: mediaBlock }),
+    createInflateRaw({ chunkSize: mediaBlock }),
+    verify, fs.createWriteStream(temp, { flags: 'wx', highWaterMark: mediaBlock }), { signal }
+  );
+  if (count !== entry.uncompressedSize || sum !== entry.crc32) {
+    throw Error('解压媒体与原稿记录不一致：' + entry.fileName);
+  }
+}
+
 /**
  * Stream-extract a single entry (used for lazy DEFLATE media caching) to disk atomically.
  */
@@ -185,13 +222,15 @@ export async function extractSingleEntryToFile(
   pptxPath: string,
   partPath: string,
   destPath: string,
-  expectedHash?: string
+  expectedHash?: string,
+  signal?: AbortSignal
 ): Promise<void> {
+  signal?.throwIfAborted();
   await fsp.mkdir(path.dirname(destPath), { recursive: true });
-  const tmpPath = `${destPath}.${process.pid}.${Date.now()}.tmp`;
+  const tmpPath = `${destPath}.${randomUUID()}.tmp`;
 
   const hash = expectedHash ? createHash('sha256') : null;
-  await new Promise<void>((resolve, reject) => {
+  const transfer = new Promise<void>((resolve, reject) => {
     yauzl.open(pptxPath, { lazyEntries: true, autoClose: true }, (err, zipfile) => {
       if (err || !zipfile) {
         reject(err ?? new Error('无法打开 PPTX 解压媒体'));
@@ -203,34 +242,44 @@ export async function extractSingleEntryToFile(
         if (!found) reject(new Error(`在 PPTX 中未找到条目: ${partPath}`));
       });
       zipfile.on('entry', (entry: yauzl.Entry) => {
+        if (signal?.aborted) {
+          zipfile.close();
+          reject(signal.reason);
+          return;
+        }
         if (entry.fileName !== partPath) {
           zipfile.readEntry();
           return;
         }
         found = true;
+        if (hash && entry.compressionMethod === 8 && !entry.isEncrypted() && entry.uncompressedSize >= mediaBlock) {
+          inflateVideo(pptxPath, zipfile.fileSize, entry, tmpPath, hash, signal)
+            .finally(() => zipfile.close()).then(resolve, reject);
+          return;
+        }
         zipfile.openReadStream(entry, (streamErr, readStream) => {
           if (streamErr || !readStream) {
+            zipfile.close();
             reject(streamErr ?? new Error('无法创建解压流'));
             return;
           }
-          const writeStream = fs.createWriteStream(tmpPath);
-          readStream.on('error', reject);
-          writeStream.on('error', reject);
-          writeStream.on('finish', () => {
-            zipfile.close();
-            resolve();
-          });
           if (hash) readStream.on('data', block => hash.update(block));
-          readStream.pipe(writeStream);
+          pipeline(readStream, fs.createWriteStream(tmpPath), { signal })
+            .finally(() => zipfile.close()).then(resolve, reject);
         });
       });
       zipfile.readEntry();
     });
   });
 
-  if (hash && hash.digest('hex') !== expectedHash) {
-    await fsp.unlink(tmpPath);
-    throw Error('解压媒体与确认时的原流不一致：' + partPath);
+  try {
+    await transfer;
+    signal?.throwIfAborted();
+    if (hash && hash.digest('hex') !== expectedHash) throw Error('解压媒体与确认时的原流不一致：' + partPath);
+    await fsp.rename(tmpPath, destPath);
+  } catch (error) {
+    // 等管线释放文件句柄后再清理，避免中断时留下可被后续请求误用的半件。
+    await fsp.rm(tmpPath, { force: true });
+    throw error;
   }
-  await fsp.rename(tmpPath, destPath);
 }

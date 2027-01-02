@@ -102,8 +102,21 @@ for(const ended of [false,true])test('D05 双路快照冷恢复'+(ended?'终点�
     if(ended){
       assert.ok(measured[0].muted);
       await page.getByRole('button',{name:'继续',exact:true}).click();
+      // 继续只发起恢复。等舞台回执和画面都放行后，才把下一次物理点击计作重播。
+      await page.locator('[data-stage-output=live] [data-stage-view=active]:not([inert]) '+
+        '.ds-popup-anchor [data-layer-key]:not([data-frozen])').waitFor();
+      const resumed=await page.evaluate(async()=>{
+        const {live,awaitingRecoveryResume}=(await window.deckstage.getWindowBootstrap()).state;
+        return {...live,awaitingRecoveryResume};
+      });
+      assert.equal(resumed.mode,'live');
+      assert.ok(!resumed.fault&&!resumed.pending&&!resumed.closingForNavigation&&!resumed.awaitingRecoveryResume);
       const owner=page.locator('.ds-popup-anchor .pp-media[data-spid="11"]');
       const r=await owner.boundingBox();
+      assert.ok(await owner.evaluate((el,r)=>{
+        const root=el.getRootNode(),x=r.x+r.width/2,y=r.y+r.height/2;
+        return document.elementFromPoint(x,y)===root.host&&el.contains(root.elementFromPoint(x,y));
+      },r),'裁剪视频中心未能接收点击');
       await page.mouse.click(r.x+r.width/2,r.y+r.height/2);
       await page.waitForTimeout(190);
       const replay=await vs.first().evaluate(v=>({paused:v.paused,time:v.currentTime,muted:v.muted}));

@@ -114,13 +114,23 @@ export async function inspectDelivery(project: DeckProject, opts: CheckOptions =
   const diagnostics = report.diagnostics;
   const stamps = new Map<string, string>();
   for (const scene of scenes) diagnostics.push(...inspectBindings(scene));
+  const pageFonts = scenes.map(scene => ({ scene, names: requiredFonts(scene) }));
+  const fonts = new Set(pageFonts.flatMap(page => page.names));
+  const measureFonts = async () => opts.fontProbe ? opts.fontProbe([...fonts], project) : [...fonts];
+  let measured: PromiseSettledResult<Awaited<ReturnType<FontProbe>>> | undefined;
   for (const [id, src] of Object.entries(project.sources)) {
     opts.signal?.throwIfAborted();
     try {
       const file = await resolveFile(src.originalPath, opts, 'sources');
       if (id !== src.sourceId) throw Error('来源标识与工程索引不符。');
       stamps.set(file, await fileStamp(file));
-      const current = await rebuildSourceIndex(src, file, opts.mode);
+      const index = rebuildSourceIndex(src, file, opts.mode);
+      // 只在放映快检时，让独立字形实测与第一份已固定身份的原稿读目录重叠。
+      // 两边都收尾后再处理结果，避免把探测异常误报为原稿损坏。
+      if (quick && !measured && fonts.size && opts.fontProbe && !opts.signal?.aborted) {
+        [, measured] = await Promise.allSettled([index, measureFonts()]);
+      }
+      const current = await index;
       // 旧稿仅有旧格式页摘要和部件 CRC，不能把缺少原流证明的新格式当作旧稿。
       if (!hasSourceEvidence(project, src)) {
         throw Error('无法核对导入时的原流摘要，请重新关联并预览原稿。');
@@ -169,11 +179,10 @@ export async function inspectDelivery(project: DeckProject, opts: CheckOptions =
   for (const { source, asset, message } of streams?.issues ?? []) {
     diagnostics.push(...sourceIssues(project, source, message, [asset.partPath], 'MEDIA_DECODE_FAILED', diagnostics.length));
   }
-  const fonts = new Set(scenes.flatMap(requiredFonts));
   if (fonts.size) {
-    const observations = opts.fontProbe ? await opts.fontProbe([...fonts], project) : [...fonts];
-    for (const scene of scenes) {
-      const names = requiredFonts(scene);
+    if (measured?.status === 'rejected') throw measured.reason;
+    const observations = measured ? measured.value : await measureFonts();
+    for (const { scene, names } of pageFonts) {
       const replacements = new Set<string>();
       for (const item of observations) {
         if (typeof item === 'string') {

@@ -46,6 +46,72 @@ async function coldOpen(file, observe, setup) {
   } finally { await browser.close(); }
 }
 
+test('网页保护、确认收声、重新开场和浏览器拒绝全屏时遮黑',async()=>{
+  const dir=directory('web-show'),file=path.join(dir,'show.pptx'),out=path.join(dir,'show');
+  createSyntheticPptx(file,{slideCount:2,withVideo:true});
+  const p=importedProject(await importWorker(file));
+  const slot=p.scenes[p.homeSceneId].mediaSlots[0];
+  slot.autoPlay=true;
+  await core.publishWebBundle(p,out,'directory',undefined,async()=>true);
+  fs.renameSync(file,file+'.detached');
+  await coldOpen(path.join(out,entry),async page=>{
+    const mode=name=>page.locator('[data-stage-output='+name+']').waitFor();
+    const key=name=>page.keyboard.press(name);
+    const playing=()=>page.locator('video').evaluate(v=>new Promise((resolve,reject)=>{
+      const tick=()=>!v.paused&&v.currentTime>.08?resolve():requestAnimationFrame(tick);
+      setTimeout(()=>reject(Error('未开始或未继续播放')),5000);tick();
+    }));
+    await playing();
+    const clip=await page.locator('video').elementHandle();
+    const level=await clip.evaluate(v=>[v.volume,v.muted]);
+    await key('Escape');
+    await key('f');
+    await mode('hold');
+    const still=await clip.evaluate(v=>v.currentTime);
+    await key('b');
+    await mode('black');
+    for (const k of ['PageDown','ArrowRight','Enter','Space','Escape','f']) await key(k);
+    await mode('black');
+    await key('b');
+    await mode('hold');
+    assert.ok(await clip.evaluate((v,t)=>v.isConnected&&v.muted&&v.paused&&Math.abs(t-v.currentTime)<=.05,still));
+    await key('f');
+    await playing();
+    assert.deepEqual(await clip.evaluate(v=>[v.volume,v.muted]),level);
+    const ask=page.getByRole('alertdialog');
+    await key('Control+Shift+q');
+    await ask.waitFor();
+    assert.equal(await page.evaluate(()=>document.activeElement.textContent),'取消');
+    await key('Escape');
+    await ask.waitFor({state:'detached'});
+    await key('Control+Shift+q');
+    await ask.getByRole('button',{name:'结束放映'}).focus();
+    await page.keyboard.down('Enter');
+    await page.locator('#start').waitFor();
+    await page.keyboard.down('Enter');
+    await page.keyboard.up('Enter');
+    assert.equal(await page.locator('#start:focus').count(),1,'按住结束键不得自动重放');
+    assert.ok(await clip.evaluate(v=>!v.isConnected&&v.paused));
+    assert.equal(await page.locator('video,audio,[data-stage-output]').count(),0);
+    await page.waitForFunction(()=>!document.fullscreenElement);
+    await page.evaluate(()=>{document.documentElement.requestFullscreen=()=>Promise.reject(Error('拒绝全屏'));});
+    await page.locator('#start').click();
+    const retry=page.getByRole('button',{name:'进入全屏'});
+    await retry.waitFor();
+    await playing();
+    assert.ok(await clip.evaluate(v=>!v.isConnected&&v.paused));
+    await key('b');
+    await mode('black');
+    assert.equal(await retry.isVisible(),false,'黑屏时全屏重试不能盖在观众画面上');
+    await key('b');
+    await mode('hold');
+    await key('f');
+    await mode('live');
+    await retry.waitFor();
+    log('网页应急',{held:true,cleanExit:true,fullscreenDenied:true});
+  });
+});
+
 for (const name of ['six','nineteen']) test('网页真稿 '+name+' 原件字节及断源文件冷开',async()=>{
   const dir=directory(name), file=path.join(dir,'input.pptx');
   storage.clone(await sample(name),file);
@@ -73,8 +139,11 @@ for (const name of ['six','nineteen']) test('网页真稿 '+name+' 原件字节�
     assert.match(summary,/网页放映共 19 页/);
     const audience=await present(ui,doc);
     await geometry(audience,1280,720);
-    const local=await directPage(ui,out,1280,720);
+    const local=await directPage(ui,out,1280,720,true);
     await local.locator('#start').click();
+    // 原生全屏会重置模拟视口，等进入全屏后再设置同一采样网格，防止只截到物理屏左上角。
+    await local.waitForFunction(()=>!!document.fullscreenElement);
+    await geometry(local,1280,720);
     // 同一 Chromium 和屏幕网格，取首张含图片、图表、表格的真实页面分别对照。
     const scenes=project.mainOrder.map(id=>project.scenes[id]);
     const selected=new Set(['pp-pic','pp-chart','pp-table'].map(k=>scenes.findIndex(sc=>sc.html.includes(k))));
@@ -82,7 +151,11 @@ for (const name of ['six','nineteen']) test('网页真稿 '+name+' 原件字节�
     assert.ok(selected.size);
     let prev=0;
     for(const i of [...selected].sort((a,b)=>a-b)) {
-      for(;prev<i;prev++) await local.keyboard.press('PageDown');
+      for(;prev<i;prev++) {
+        await local.keyboard.press('PageDown');
+        // 每次独立翻页等上一页呈现完毕。两次快按与长按另有独立回归。
+        await local.locator('[data-stage-view=active]:not([inert]) [data-slide-slot=incoming] .pp-slide[data-index="'+(prev+1)+'"]').waitFor();
+      }
       if(i) await audience.evaluate(sceneId=>window.deckstage.sendPlaybackCommand({type:'nav-goto',sceneId}),project.mainOrder[i]);
       const snaps=[];
       for (const page of [audience,local]) {
@@ -94,6 +167,7 @@ for (const name of ['six','nineteen']) test('网页真稿 '+name+' 原件字节�
           await document.fonts.ready;
         });
         await page.waitForTimeout(160);
+        assert.deepEqual(await page.evaluate(()=>[innerWidth,innerHeight,devicePixelRatio]),[1280,720,1]);
         const png=path.join(dir,page===local?'web.png':'app.png');
         await page.screenshot({path:png});
         snaps.push(png);
@@ -157,6 +231,17 @@ for (const name of ['six','nineteen']) test('网页真稿 '+name+' 原件字节�
       }
     }
     assert.equal(media,inline?0:2);
+    if (inline) {
+      const at=i=>page.locator('#root[aria-busy=false] [data-slide-slot=incoming] .pp-slide[data-index="'+i+'"]').waitFor();
+      await at(count-1);
+      await page.keyboard.press('PageUp');
+      await page.keyboard.press('PageUp');
+      await at(count-3);
+      await page.keyboard.down('PageUp');
+      await page.keyboard.down('PageUp');
+      await page.keyboard.up('PageUp');
+      await at(count-4);
+    }
     log('全稿翻页',{name,count,media});
   };
   await coldOpen(inline?moved:path.join(moved,entry),play);
@@ -261,6 +346,13 @@ with zipfile.ZipFile('seed.pptx') as z,zipfile.ZipFile('PRIVATE.pptx','x') as ou
       await page.locator('.ds-popup-anchor .ds-audience-hotspot').click();
       await page.locator('.ds-popup-anchor').nth(1).waitFor();
       assert.equal(await page.locator('.ds-popup-anchor').count(),2);
+      for (const n of [1,0]) {
+        await page.keyboard.press('Escape');
+        await page.locator('.ds-popup-anchor').nth(n).waitFor({state:'detached'});
+        assert.equal(await page.locator('.ds-popup-anchor').count(),n);
+      }
+      await page.keyboard.press('Escape');
+      assert.equal(await page.locator('[data-stage-output=live]').count(),1);
     });
   }
   log('分享闭包',{pages:3,excluded:4,oldMarker:false,checked:ids,products:2});
@@ -321,7 +413,7 @@ test('有声动画网页 ZIP 一次手势启动，真实裁剪、内页接管和
       const a=r.getAnimations()[0],length=r.getTotalLength();
       await a.ready;
       const start=a.currentTime;
-      // 在暂停已生效后逐段取样。把每一帧的采样点顺时针平移，缺口应落在相同的七个点上。
+      // 暂停生效后逐段取样。采样点随每帧顺时针平移，两个缺口应各占七个点，相隔半周。
       const holes=Array.from({length:8},(_,i)=>{
         a.currentTime=i*500;
         return Array.from({length:100},(_,j)=>j)
@@ -336,12 +428,12 @@ test('有声动画网页 ZIP 一次手势启动，真实裁剪、内页接管和
     log('方框缺口',cycle);
     assert.deepEqual(cycle.frame,['none','none']);
     assert.equal(cycle.path,100);
-    assert.equal(cycle.dash,'93px, 7px');
+    assert.equal(cycle.dash,'43px, 7px');
     assert.deepEqual(cycle.timing,['4s','linear','infinite']);
     assert.deepEqual(cycle.offsets,[0,-100]);
     assert.equal(cycle.state,'paused');
     assert.ok(cycle.frozen>=250);
-    for(const hole of cycle.holes) assert.deepEqual(hole,[93,94,95,96,97,98,99]);
+    for(const hole of cycle.holes) assert.deepEqual(hole,[43,44,45,46,47,48,49,93,94,95,96,97,98,99]);
     const gapTime=()=>gap.evaluate((r,a)=>r.getAnimations()[0]===a?a.currentTime:null,motion);
     const frozen=cycle.frozen;
     await box.locator('[title=下一页]').click();
@@ -512,8 +604,9 @@ async function verifyCopies(p,dir,zip) {
     if(!page.url().startsWith('http:')) return;
     // 同页两路都卡在元数据前，纯手动的一路没有播放命令，不应跟着亮提示。
     const hold=Promise.withResolvers();
-    await page.route('**/*.mp4',async route=>{await hold.promise;await route.abort().catch(()=>{});});
-    try {
+    const stalled=async route=>{await hold.promise;await route.abort().catch(()=>{});};
+    await page.route('**/*.mp4',stalled);
+    const startWaiting=async()=>{
       await page.reload();
       await page.evaluate(()=>{
         const p=window.__DECKSTAGE_DATA__;
@@ -522,16 +615,39 @@ async function verifyCopies(p,dir,zip) {
       await page.locator('#start').click();
       await hint.first().waitFor();
       await page.waitForTimeout(120);
+    };
+    try {
+      await startWaiting();
       const state=await videos.evaluateAll(vs=>vs.map(v=>[v.readyState,!!v.parentElement.querySelector('.ds-video-loading')]));
       assert.deepEqual(state,[[0,true],[0,false]]);
-      await videos.first().evaluate(v=>{v.src='data:video/mp4;base64,AAAA';v.load();});
-      await hint.first().waitFor({state:'detached'});
+      // 原手动等待提示与清退用健康场次验证，故障场次不得翻页绕过保护。
       await videos.nth(1).evaluate(v=>{void v.play().catch(()=>{});});
-      await hint.first().waitFor();
+      await hint.nth(1).waitFor();
       await page.keyboard.press('PageDown');
       await page.locator('[data-slide-slot=incoming] .pp-slide[data-index="1"]').waitFor();
       await hint.first().waitFor({state:'detached'});
-      log('手动等待与清退',{state,error:true,exit:true});
+      await startWaiting();
+      await videos.first().evaluate(v=>{v.src='data:video/mp4;base64,AAAA';v.load();});
+      await hint.first().waitFor({state:'detached'});
+      const retry=page.getByRole('button',{name:'重试'});
+      await retry.waitFor();
+      assert.equal(await page.locator('[data-stage-black]').count(),1);
+      assert.doesNotMatch(await page.locator('body').innerText(),/图元|第 1 页|\/assets\/|播放失败/);
+      for(const k of ['PageDown','Enter','Space','b','f']) await page.keyboard.press(k);
+      assert.equal(await page.locator('[data-slide-slot=incoming] .pp-slide[data-index="0"]').count(),1);
+      assert.equal(await retry.isVisible(),true);
+      hold.resolve();
+      await page.unroute('**/*.mp4',stalled);
+      await retry.click();
+      await retry.waitFor({state:'detached'});
+      await page.locator('#root[aria-busy=false] [data-stage-black]').waitFor();
+      assert.equal(await retry.count(),0);
+      assert.deepEqual(await videos.evaluateAll(vs=>vs.map(v=>v.paused&&v.muted&&v.readyState>=2)),[true,true]);
+      await page.keyboard.press('b');
+      await page.locator('[data-stage-output=hold]').waitFor();
+      await page.keyboard.press('f');
+      await page.locator('[data-stage-output=live]').waitFor();
+      log('手动等待与清退',{state,error:true,exit:true,retry:true});
     } finally {hold.resolve();}
   };
   await coldOpen(path.join(dest,entry),play);

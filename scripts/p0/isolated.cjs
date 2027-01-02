@@ -19,6 +19,17 @@ app.on('browser-window-created', (_, win) => {
   win.webContents.setBackgroundThrottling(false);
 });
 app.whenReady().then(() => {
+  // 仅本轮隐藏样张在独立包启动前模拟扩展屏。只改本进程枚举，不操作系统显示设置。
+  if (fs.existsSync(path.join(dir, 'venue-sample-dual'))) {
+    if (!dir.startsWith(process.env.DS_STORAGE_RUN + path.sep) || !app.commandLine.hasSwitch('mute-audio') ||
+        !process.argv.includes(path.resolve(__dirname, '../fidelity/hidden.cjs'))) throw Error('需要受管隐藏样张');
+    const { screen } = require('electron');
+    const target = screen.getPrimaryDisplay();
+    const left = rect => ({ ...rect, x: rect.x - target.bounds.width });
+    const panel = { ...target, id: target.id + 1, bounds: left(target.bounds), workArea: left(target.workArea) };
+    screen.getPrimaryDisplay = () => panel;
+    screen.getAllDisplays = () => [panel, target];
+  }
   session.defaultSession.webRequest.onBeforeRequest((req, done) => {
     const url = new URL(req.url);
     const allow = ['file:', 'data:', 'blob:', 'about:'].includes(url.protocol) ||
@@ -29,6 +40,11 @@ app.whenReady().then(() => {
 // 隔离测试不能弹出系统对话框。记录每次确认的真实文案，拒绝路径按场景单独验证。
 dialog.showMessageBox = async (...args) => {
   const opts = args.at(-1);
+  if (opts.title === '离线放映' && opts.message === '上次放映意外中断' &&
+      fs.existsSync(path.join(dir,'recover-standalone'))) {
+    fs.writeFileSync(path.join(dir,'offline-question.json'),JSON.stringify(opts),{flag:'wx'});
+    return {response:opts.buttons.indexOf('恢复现场')};
+  }
   if (opts.title !== '确认字体回退') throw Error('未登记的对话框');
   const response = fs.existsSync(path.join(dir,'accept-fonts')) ? 1 : 0;
   fs.appendFileSync(path.join(dir,'fonts.jsonl'), JSON.stringify({ ...opts, response }) + '\n');

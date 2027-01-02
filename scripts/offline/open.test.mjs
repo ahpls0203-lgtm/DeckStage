@@ -222,7 +222,16 @@ test('生成优化件保留旧注册原流，实播解码失败精确定位到�
   const doc=path.join(dir,'live.deckstage');
   fs.writeFileSync(doc,JSON.stringify(p));
   await isolated(dir,false,async ui=>{
+    // 故障详情只能出现在独立的操作屏。
+    await ui.app.evaluate(({screen})=>{
+      const target=screen.getPrimaryDisplay(), x=target.bounds.x-target.bounds.width;
+      const main={...target,id:target.id+101,bounds:{...target.bounds,x},workArea:{...target.workArea,x}};
+      screen.getPrimaryDisplay=()=>main;
+      screen.getAllDisplays=()=>[main,target];
+    });
     const page=await present(ui,doc);
+    const control=ui.app.windows().find(w=>w.url().endsWith('?role=presenter'));
+    assert.ok(control);
     const scene=p.scenes[p.homeSceneId];
     const slot=scene.mediaSlots[0];
     const video=page.locator('.pp-media[data-spid="'+slot.objectId+'"] video').first();
@@ -236,12 +245,19 @@ test('生成优化件保留旧注册原流，实播解码失败精确定位到�
     assert.notEqual(copy.optimizedSha256,before);
     assert.equal(await readStream(),before);
     await video.evaluate(v=>{v.src=URL.createObjectURL(new Blob(['broken'],{type:'video/mp4'}));v.load();});
-    await page.waitForFunction(()=>!!document.querySelector('[data-testid=live-media-warning]'),null,{timeout:3500});
-    const message=(await boot(page)).mediaWarning;
+    await control.waitForFunction(()=>!!document.querySelector('[data-testid=live-media-warning]'),null,{timeout:3500});
+    assert.equal((await boot(page)).mediaWarning,undefined);
+    assert.equal(await page.locator('[data-testid=live-media-warning]').count(),0);
+    assert.equal((await boot(page)).state.live.mode,'black');
+    const message=(await boot(control)).mediaWarning;
     assert.match(message,new RegExp('第 1 页.*图元 '+slot.objectId+' '));
     assert.ok(!message.includes('图元 '+scene.mediaSlots[1].objectId+' '));
     await video.evaluate(async(v,url)=>{v.src=url;await v.play();},url);
-    await page.locator('[data-testid=live-media-warning]').waitFor({state:'detached'});
+    assert.equal((await boot(page)).state.live.mode,'black');
+    await control.getByRole('button',{name:/重试/}).first().click();
+    await control.locator('[data-testid=live-media-warning]').waitFor({state:'detached'});
+    assert.equal((await boot(page)).state.live.mode,'black');
+    assert.equal((await boot(page)).state.live.fault,undefined);
     log('播放故障与恢复',{message,before,copy:copy.optimizedSha256});
   });
 });

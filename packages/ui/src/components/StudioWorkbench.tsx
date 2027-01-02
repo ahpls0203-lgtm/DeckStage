@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { deckStageIcon } from '../brand.js';
+import { deckStageIconForTheme } from '../brand.js';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import {
   ArrowLeft,
   ChevronDown,
   FolderOpen,
   Moon,
+  MonitorCheck,
   MoreHorizontal,
   MousePointer2,
   Navigation,
@@ -77,6 +78,7 @@ export interface StudioWorkbenchProps {
   onSaveProject: () => void;
   onSaveCopy?: () => void;
   onStartPresentation: (startSceneId?: string) => void;
+  onRehearsal?: () => void;
   onReturnToLibrary?: () => void;
   onOptimizeVideo?: (assetId: string) => void;
   inspectDelivery?: (project: DeckProject) => Promise<import('@deckstage/project').PreflightReport>;
@@ -110,6 +112,7 @@ interface StudioTopbarProps {
   onRedo: () => void;
   onToggleTheme: () => void;
   onStartPresentation: (startSceneId?: string) => void;
+  onRehearsal?: () => void;
   onOpenPublishModal: () => void;
 }
 
@@ -132,6 +135,7 @@ const StudioTopbar: React.FC<StudioTopbarProps> = React.memo(
     onRedo,
     onToggleTheme,
     onStartPresentation,
+    onRehearsal,
     onOpenPublishModal,
   }) => {
     const slice = useWorkbenchSelector(
@@ -169,7 +173,7 @@ const StudioTopbar: React.FC<StudioTopbarProps> = React.memo(
             </button>
           )}
           <div className="ds-topbar-brand">
-            <img src={deckStageIcon} alt="" width={22} height={22} />
+            <img src={deckStageIconForTheme(project.theme)} alt="" width={22} height={22} />
             <span>DeckStage</span>
           </div>
 
@@ -377,8 +381,9 @@ const StudioTopbar: React.FC<StudioTopbarProps> = React.memo(
             <DropdownMenu.Trigger asChild>
               <button
                 type="button"
-                className="ds-btn ds-btn-ghost ds-btn-icon ds-topbar-show-narrow"
-                disabled={!activeScene}
+                className={'ds-btn ds-btn-ghost ds-btn-icon' + (onRehearsal ? '' : ' ds-topbar-show-narrow')}
+                disabled={!activeScene && !onRehearsal}
+                aria-label="更多放映选项"
                 title="更多放映选项"
               >
                 <ChevronDown size={14} />
@@ -391,8 +396,13 @@ const StudioTopbar: React.FC<StudioTopbarProps> = React.memo(
                   disabled={!activeScene}
                   onSelect={() => activeScene && onStartPresentation(activeScene.sceneId)}
                 >
-                  从当前页放映
+                  <Play size={14} aria-hidden />从当前页放映
                 </DropdownMenu.Item>
+                {onRehearsal && (
+                  <DropdownMenu.Item className="ds-dropdown-item" onSelect={onRehearsal}>
+                    <MonitorCheck size={14} aria-hidden />会前彩排
+                  </DropdownMenu.Item>
+                )}
               </DropdownMenu.Content>
             </DropdownMenu.Portal>
           </DropdownMenu.Root>
@@ -437,6 +447,7 @@ export const StudioWorkbench: React.FC<StudioWorkbenchProps> = ({
   onSaveProject,
   onSaveCopy,
   onStartPresentation,
+  onRehearsal,
   onReturnToLibrary,
   onOptimizeVideo,
   inspectDelivery,
@@ -1356,6 +1367,7 @@ export const StudioWorkbench: React.FC<StudioWorkbenchProps> = ({
         onRedo={onRedo}
         onToggleTheme={toggleTheme}
         onStartPresentation={onStartPresentation}
+        onRehearsal={onRehearsal}
         onOpenPublishModal={openPublishModal}
       />
 

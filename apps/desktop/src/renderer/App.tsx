@@ -1,3 +1,5 @@
+import { OutputCheck, OutputPattern, SafeConsole, useAudienceDevices } from './OutputCheck.js';
+import type { OutputInfo } from '../shared/output.js';
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   applySourceUpdatePlan,
@@ -12,7 +14,7 @@ import {
   type SourceRevision,
   type SourceUpdatePlan,
 } from '@deckstage/project';
-import type { StagePlaybackState } from '@deckstage/playback';
+import type { PlaybackCommand, StagePlaybackState } from '@deckstage/playback';
 import { AudienceStage, PresenterView, StageErrorBoundary, StudioWorkbench } from '@deckstage/ui';
 import type {
   DeckStageBridge,
@@ -107,6 +109,7 @@ async function persistDraft(session: EditorSession, target: DeckProject) {
 export const App: React.FC = () => {
   const [role, setRole] = useState<WindowRole>('studio');
   const [bootstrapped, setBootstrapped] = useState(false);
+  const [output, setOutput] = useState<OutputInfo>();
   const [mediaWarning, setMediaWarning] = useState('');
   const [checkingPresentation, setCheckingPresentation] = useState(false);
 
@@ -145,6 +148,7 @@ export const App: React.FC = () => {
   // Audience / Presenter synced state
   const [liveProject, setLiveProject] = useState<DeckProject | null>(null);
   const [liveState, setLiveState] = useState<StagePlaybackState | null>(null);
+  useAudienceDevices(bootstrapped && (role === 'audience' || role === 'show-offline'), output, liveState?.live);
   const [penTool, setPenTool] = useState<'none' | 'laser' | 'pen'>('none');
   const [gpuHardwareCompositing, setGpuHardwareCompositing] = useState(true);
 
@@ -224,16 +228,28 @@ export const App: React.FC = () => {
     let unsubClose: (() => void) | undefined;
     let unsubRecovery: (() => void) | undefined;
 
+    // 先订阅再读取初始状态，避免切屏时读到过时的 bootstrap 覆盖最新回执。
+    let canceled = false;
+    const isShow = ['audience','show-offline','presenter'].includes(new URLSearchParams(location.search).get('role') ?? '');
+    const update = (value: StagePlaybackState) => setLiveState(old => old && old.version > value.version ? old : value);
+    const updateOutput = (value: OutputInfo) => setOutput(old => old && old.revision > value.revision ? old : value);
+    const unsubOutput = isShow ? bridge.onOutputChange(updateOutput) : undefined;
+    const unsubEnd = isShow ? bridge.onRequestEnd(() => {
+      window.dispatchEvent(new Event('deckstage-request-end'));
+    }) : undefined;
+    if (isShow) unsubState = bridge.onPlaybackState(update);
     void bridge.getWindowBootstrap().then(async (boot) => {
+      if (canceled) return;
       setRole(boot.role);
+      if (boot.output) updateOutput(boot.output);
       setGpuHardwareCompositing(boot.gpuHardwareCompositing ?? true);
       if (boot.role !== 'studio') {
         setMediaWarning(boot.mediaWarning ?? '');
         unsubMedia = bridge.onMediaWarning(setMediaWarning);
         setLiveProject(boot.project);
-        setLiveState(boot.state);
+        if (boot.state) update(boot.state);
         setPenTool(boot.penTool);
-        unsubState = bridge.onPlaybackState((st) => setLiveState(st));
+        if (!unsubState) unsubState = bridge.onPlaybackState(update);
         unsubPen = bridge.onPenToolChange((t) => setPenTool(t));
       } else {
         const preferred = boot.preferredTheme ?? 'light';
@@ -252,12 +268,14 @@ export const App: React.FC = () => {
         });
         await refreshRecovery();
         await refreshLibrary();
-        if (boot.offlineError) setNoticeBanner(boot.offlineError);
       }
       setBootstrapped(true);
     });
 
     return () => {
+      canceled = true;
+      unsubOutput?.();
+      unsubEnd?.();
       unsubState?.();
       unsubMedia?.();
       unsubPen?.();
@@ -752,6 +770,8 @@ export const App: React.FC = () => {
   );
 
   if (!bootstrapped) {
+    if (/[?&]role=(audience|show-offline|presenter)(&|$)/.test(location.search))
+      return <div style={{position:'fixed', inset:0, background:'#000'}} />;
     return (
       <div
         className="ds-canvas"
@@ -782,69 +802,41 @@ export const App: React.FC = () => {
     );
   }
 
-  const mediaAlert = mediaWarning && (
-    <aside role="alert" data-testid="live-media-warning" style={{
-      position: 'fixed', bottom: 16, left: 16, right: 16, zIndex: 2000, maxHeight: '24vh',
-      overflow: 'auto', overflowWrap: 'anywhere', background: '#361814f2', color: '#fff',
-      padding: '10px 14px', borderRadius: 8, fontSize: 14, lineHeight: 1.5,
-    }}>
-      <strong>媒体播放异常。请核对文件和编码，修复后重新进入受影响的页面。</strong>
-      <div style={{ whiteSpace: 'pre-line' }}>{mediaWarning}</div>
-    </aside>
-  );
-
-  // Audience or Offline-Show Fullscreen Stage
-  if (role === 'audience' || role === 'show-offline') {
-    if (!liveProject || !liveState) {
-      return <div style={{ width: '100vw', height: '100vh', background: '#000' }} />;
-    }
-    return (
-      <StageErrorBoundary label="观众端舞台" resetKey={liveState.currentMainSceneId ?? 'stage'}>
-        <AudienceStage
-          project={liveProject}
-          state={liveState}
-          penTool={penTool}
-          gpuHardwareCompositing={gpuHardwareCompositing}
-          dispatch={(cmd) => {
-            void window.deckstage?.sendPlaybackCommand(cmd);
-          }}
-          onReportMediaStates={(states) => {
-            window.deckstage?.reportMediaStates(states);
-          }}
-          onEscapeAtRoot={() => {
-            void window.deckstage?.stopPresentation();
-          }}
-        />
-        {mediaAlert}
-      </StageErrorBoundary>
-    );
-  }
-
-  // Dual-Screen Presenter Console
-  if (role === 'presenter') {
-    if (!liveProject || !liveState) {
-      return <div style={{ width: '100vw', height: '100vh' }} />;
-    }
-    return (
-      <StageErrorBoundary label="演讲者控制台" resetKey={liveState.currentMainSceneId ?? 'presenter'}>
-        <PresenterView
-          project={liveProject}
-          state={liveState}
-          penTool={penTool}
-          onChangePenTool={(t) => {
-            setPenTool(t);
-            void window.deckstage?.setPenTool(t);
-          }}
-          dispatch={(cmd) => {
-            void window.deckstage?.sendPlaybackCommand(cmd);
-          }}
-          onExit={() => {
-            void window.deckstage?.stopPresentation();
-          }}
-        />
-        {mediaAlert}
-      </StageErrorBoundary>
-    );
+  if (role === 'audience' || role === 'show-offline' || role === 'presenter') {
+    if (!liveProject || !liveState || !output)
+      return <div style={{position:'fixed', inset:0, background:'#000'}} />;
+    const presenter = role === 'presenter';
+    const {live} = liveState;
+    const dispatch = (cmd: PlaybackCommand) => {
+      // 由创建此回调的现场提供标识，旧回调绝不借用新代次。
+      const id = live ? {epoch:live.epoch, instanceId:live.instanceId} : {};
+      void window.deckstage?.sendPlaybackCommand({...id, ...cmd});
+    };
+    const verify = () => void window.deckstage?.outputAction({type:'inspect', revision:output.revision});
+    const exit = () => void window.deckstage?.stopPresentation();
+    const owner = presenter || !output.dual;
+    const privateScreen = output.verified || output.reason === 'sound';
+    return <>
+      {presenter ? privateScreen ? (
+        <StageErrorBoundary label="放映控制" resetKey={liveState.currentMainSceneId ?? 'presenter'}>
+          <PresenterView project={liveProject} state={liveState} penTool={penTool}
+            onChangePenTool={tool => {setPenTool(tool); void window.deckstage?.setPenTool(tool);}}
+            dispatch={dispatch} onExit={exit} onVerifyOutput={verify} mediaWarning={mediaWarning}/>
+        </StageErrorBoundary>
+      ) : (
+        <SafeConsole state={liveState} dispatch={dispatch} verify={verify} exit={exit}/>
+      ) : (
+        <StageErrorBoundary publicOutput label="观众端舞台" resetKey={live?.instanceId ?? 'stage'}
+          onStageFailure={() => { void window.deckstage?.outputAction({type:'render-failed'}); }}>
+          <AudienceStage project={liveProject} state={liveState} penTool={penTool}
+            gpuHardwareCompositing={gpuHardwareCompositing} dispatch={dispatch}
+            onReportMediaStates={states => window.deckstage?.reportMediaStates(states)}
+            onVerifyOutput={owner ? verify : undefined} onConfirmEnd={owner ? exit : undefined} />
+          {output.pattern && <OutputPattern/>}
+        </StageErrorBoundary>
+      )}
+      {owner && output.checking && <OutputCheck key={output.revision} info={output}/>}
+    </>;
   }
 
   const exitModal = closeConfirmOpen ? (
@@ -984,6 +976,8 @@ export const App: React.FC = () => {
     <>
       <StudioWorkbench
         key={session.id}
+        onRehearsal={() => void window.deckstageRehearsal.open(project, session.binding?.filePath)
+          .catch((error: unknown) => setNoticeBanner('未能进入彩排。' + String(error)))}
         project={project}
         saveStatus={saveStatus}
         canUndo={history.past.length > 0}

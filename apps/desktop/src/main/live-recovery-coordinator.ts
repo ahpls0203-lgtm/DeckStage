@@ -95,6 +95,13 @@ export class LiveRecoveryCoordinator {
     return id;
   }
 
+  // 观众进程重新创建时保留当前记录、写入序号和最后一次可靠采样。
+  replaceAudience(previous: unknown, replacement: unknown): boolean {
+    if (!this.activeSession || this.activeSession.audienceSender !== previous) return false;
+    this.activeSession.audienceSender = replacement;
+    return true;
+  }
+
   getActiveSessionId(): number | null {
     return this.activeSession?.id ?? null;
   }
@@ -119,8 +126,16 @@ export class LiveRecoveryCoordinator {
     return true;
   }
 
-  notifyPlaybackStateChanged(): void {
+  notifyPlaybackStateChanged(immediate = false): void {
     if (!this.activeSession) return;
+    if (immediate) {
+      // 若上笔仍在写，沿用现有串行队列，前一笔完成后立即取最新完整状态。
+      this.activeSession.dirty = true;
+      this.activeSession.dirtySinceMs = this.now() - this.maxWaitMs;
+      this.clearTimer();
+      this.triggerFlush(this.activeSession.id);
+      return;
+    }
     this.markDirty('state');
   }
 

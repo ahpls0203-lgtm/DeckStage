@@ -46,6 +46,8 @@ export async function deck(dir,lane,mode,customize=()=>{}){
     a.stageRect={x:.04,y:.55,width:.4,height:.4};
     const first=a.pages[0];
     const b={...a,itemId:'B',label:'右窗',stageRect:{...a.stageRect,x:.55}};
+    // 只有左窗有待执行的自动翻页，右窗仍为纯手动。用原来的固定和音轨断言验证互不干扰。
+    a.pageSwitchMode='auto';
     a.pages=[first,{...first,pageId:'two'}];
     p.popupGroups.g.items.push(b);
     p.mainOrder.push(a.sceneId);

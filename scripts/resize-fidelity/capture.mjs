@@ -174,15 +174,20 @@ for (const srgb of [false, true]) for (let round = 1; round <= 3; round++) for (
     const ids={};
     for(const [key,page] of Object.entries({direct,product})){
       const start=await prepare(page,key);
-      const handle=await ui.app.browserWindow(page);
-      const properties=await handle.evaluate(w=>({id:w.id,grid:w.getContentSize(),visible:w.isVisible(),focused:w.isFocused()}));
-      await handle.dispose();
+      // 同步查唯一的原生窗口，避免跨进程等待临时句柄时引用被回收。缺窗或重名均阻断采集。
+      const properties=await ui.app.evaluate(({BrowserWindow},url)=>{
+        const matches=BrowserWindow.getAllWindows().filter(w=>!w.isDestroyed()&&w.webContents.getURL()===url);
+        if(matches.length!==1)throw Error('窗口定位不唯一');
+        const [w]=matches;
+        return {id:w.id,grid:w.getContentSize(),visible:w.isVisible(),focused:w.isFocused()};
+      },page.url());
       log('起始网格',{label,key,start,properties});
       assert.deepEqual(properties.grid,[width,width*9/16]);
       assert.deepEqual(start.viewport,[width,width*9/16,1]);
       assert.ok(!properties.visible&&!properties.focused);
       ids[key]=properties.id;
     }
+    assert.notEqual(ids.direct,ids.product);
     const result=await ui.app.evaluate(observe,{ids,sequence:[other,width],subscribed,block,dir,reverse:round%2===0});
     log('时序取证',{label,dir,entry,...result});
     assert.deepEqual(result.errors,[]);

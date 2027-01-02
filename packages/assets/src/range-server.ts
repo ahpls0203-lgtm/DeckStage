@@ -13,6 +13,12 @@ export interface RegisteredAsset {
   optimizedBinding?: string;
 }
 
+interface InflateJob {
+  work: Promise<string>;
+  controller: AbortController;
+  readers: number;
+}
+
 function fileBinding(st: fs.Stats): string {
   return [st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs].join('/');
 }
@@ -65,8 +71,9 @@ export class LocalAssetServer {
   private readonly registry = new Map<string, RegisteredAsset>();
   private readonly verifiedFiles = new Map<string, string>();
   private warmQueue: RegisteredAsset[] = [];
-  private warming = false;
-  private readonly inflightInflate = new Map<string, Promise<string>>();
+  private warming?: Promise<void>;
+  private activeWarm?: { reg: RegisteredAsset; controller: AbortController };
+  private readonly inflightInflate = new Map<string, InflateJob>();
 
   constructor(cacheDir: string, private readonly onFullRead?: (id: string, sha256: string) => void) {
     this.cacheDir = cacheDir;
@@ -98,11 +105,28 @@ export class LocalAssetServer {
     return { port: this.port, token: this.token, baseUrl: this.getBaseUrl() };
   }
 
-  async stop(): Promise<void> {
-    this.warmQueue = [];
-    if (!this.server) return;
-    await new Promise<void>((resolve) => this.server!.close(() => resolve()));
-    if (this.onFullRead) await Promise.allSettled(this.inflightInflate.values());
+  async stop({ appExit = false } = {}): Promise<void> {
+    this.prewarmVideos([]);
+    const server = this.server;
+    if (server) await new Promise<void>(resolve => {
+      // 仅应用确认退出后限制残留连接的等待时间。下方的解压、校验和临时件收尾仍须等完。
+      const timer = appExit ? setTimeout(() => {
+        console.warn('退出时媒体连接仍未关闭，断开本服务的残留连接。');
+        server.closeAllConnections();
+      }, 2000) : undefined;
+      server.close(error => {
+        clearTimeout(timer);
+        if (appExit && error) console.error('关闭媒体服务时发生异常', error);
+        resolve();
+      });
+    });
+    await this.warming;
+    const results = await Promise.allSettled([...this.inflightInflate.values()].map(job => job.work));
+    if (appExit) for (const result of results) {
+      if (result.status === 'rejected' && result.reason?.name !== 'AbortError') {
+        console.error('退出时媒体解压收尾异常', result.reason);
+      }
+    }
     this.server = null;
     this.port = 0;
   }
@@ -144,8 +168,15 @@ export class LocalAssetServer {
     return this.registry.get(assetId);
   }
 
+  private cacheFile(asset: AssetEntry): string {
+    const ext = path.extname(asset.partPath) || '.bin';
+    return path.join(this.cacheDir, 'media',
+      `${asset.sha256 ?? encodeURIComponent(asset.assetId)}-${asset.uncompressedSize}${ext}`);
+  }
+
   // 当前页优先，邻页各取一路。翻页即覆盖旧队列，正在解压的条目由正常 Range 请求共享。
   prewarmVideos(pages: string[][]) {
+    if (pages.length && this.server && !this.server.listening) return;
     const queue = new Set<RegisteredAsset>();
     for (const [index, ids] of pages.entries()) {
       let left = index === 0 ? 2 : 1;
@@ -158,26 +189,53 @@ export class LocalAssetServer {
       }
     }
     this.warmQueue = [...queue].slice(0,4);
-    if (!this.warming && this.warmQueue.length) void this.drainWarmQueue();
+    const active = this.activeWarm;
+    if (active && !active.controller.signal.aborted) {
+      // 同一原流可能被相邻页以不同槽位引用。仅撤掉已失去需求的预热读者。
+      const file = this.cacheFile(active.reg.asset);
+      if (this.warmQueue.some(reg => reg === active.reg ||
+          (reg.asset.sha256 && this.cacheFile(reg.asset) === file))) {
+        this.warmQueue = this.warmQueue.filter(reg => reg !== active.reg);
+      } else active.controller.abort();
+    }
+    if (!this.warming && this.warmQueue.length) this.warming = this.drainWarmQueue();
   }
 
   private async drainWarmQueue() {
-    this.warming = true;
     try {
       while (this.warmQueue.length) {
         const reg = this.warmQueue.shift()!;
         if (reg !== this.registry.get(reg.asset.assetId)) continue;
+        const controller = new AbortController();
+        this.activeWarm = { reg, controller };
         // 预读失败不替换媒体。正式请求仍走同一套校验并反馈具体故障。
-        await this.ensurePlayableFile(reg).catch(() => undefined);
+        await this.ensurePlayableFile(reg, controller.signal).catch(() => undefined);
       }
-    } finally { this.warming = false; }
+    } finally {
+      this.activeWarm = undefined;
+      this.warming = undefined;
+    }
   }
 
-  private async ensurePlayableFile(reg: RegisteredAsset): Promise<{
+  // 交付抽验先等待压缩音视频完成原流核验，再由浏览器计时。复用 Range 缓存和在途解压。
+  async prepareForDecode(assetId: string, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    const reg = this.registry.get(assetId);
+    if (!reg) throw Error('待检媒体尚未登记');
+    const asset = reg.asset;
+    if (asset.optimizedFilePath || asset.compressionMethod !== 8 || !/^(video|audio)\//.test(asset.mimeType)) return;
+    if (!asset.sha256) throw Error('待检媒体缺少原流摘要');
+    const prepared = await this.ensurePlayableFile(reg, signal);
+    signal?.throwIfAborted();
+    if (prepared.length !== asset.uncompressedSize) throw Error('解压媒体长度与原流不符');
+  }
+
+  private async ensurePlayableFile(reg: RegisteredAsset, signal?: AbortSignal): Promise<{
     filePath: string;
     baseOffset: number;
     length: number;
   }> {
+    signal?.throwIfAborted();
     const { asset, sourceFilePath } = reg;
 
     if (reg.binding && reg.binding !== registeredFile(sourceFilePath)) {
@@ -208,38 +266,67 @@ export class LocalAssetServer {
     }
 
     // 3. DEFLATE entry: lazy stream-inflate once into disk cache (deduplicated)
-    const ext = path.extname(asset.partPath) || '.bin';
-    const cacheFile = path.join(
-      this.cacheDir,
-      'media',
-      `${asset.sha256 ?? encodeURIComponent(asset.assetId)}-${asset.uncompressedSize}${ext}`
-    );
+    const cacheFile = this.cacheFile(asset);
 
     let pending = this.inflightInflate.get(cacheFile);
+    if (pending?.controller.signal.aborted) {
+      await pending.work.catch(() => undefined);
+      return this.ensurePlayableFile(reg, signal);
+    }
     if (!pending) {
-      pending = (async () => {
+      const controller = new AbortController();
+      const work = (async () => {
         // 跨进程缓存须重新验原流。仅在同一文件实体未变化时复用本次核验。
         const current = registeredFile(cacheFile);
         if (current && this.verifiedFiles.get(cacheFile) === current) return cacheFile;
         if (current && asset.sha256) {
           const check = crypto.createHash('sha256');
-          for await (const bytes of fs.createReadStream(cacheFile)) check.update(bytes);
+          for await (const bytes of fs.createReadStream(cacheFile, { signal: controller.signal })) check.update(bytes);
           if (check.digest('hex') === asset.sha256 && registeredFile(cacheFile) === current) {
             this.verifiedFiles.set(cacheFile, current);
             return cacheFile;
           }
         }
-        await extractSingleEntryToFile(sourceFilePath, asset.partPath, cacheFile, asset.sha256);
+        await extractSingleEntryToFile(sourceFilePath, asset.partPath, cacheFile, asset.sha256, controller.signal);
         this.verifiedFiles.set(cacheFile, fileBinding(await fsp.stat(cacheFile)));
         return cacheFile;
       })().finally(() => this.inflightInflate.delete(cacheFile));
+      pending = { work, controller, readers: 0 };
       this.inflightInflate.set(cacheFile, pending);
     }
 
-    await pending;
+    const job = pending;
+    job.readers++;
+    if (!signal) await job.work;
+    else {
+      // 取消只撤销自己的等待。最后一个读者离开时中断管线，并等待临时文件清理完毕。
+      let cancel: () => void;
+      const aborted = new Promise<never>((_, reject) => {
+        cancel = () => {
+          if (--job.readers === 0) job.controller.abort(signal.reason);
+          else reject(signal.reason);
+        };
+        signal.addEventListener('abort', cancel, { once: true });
+      });
+      try { await Promise.race([job.work, aborted]); }
+      finally { signal.removeEventListener('abort', cancel!); }
+    }
     asset.cachedFilePath = cacheFile;
     const st = await fsp.stat(cacheFile);
     return { filePath: cacheFile, baseOffset: 0, length: st.size };
+  }
+
+  private async prepareResponse(reg: RegisteredAsset, res: http.ServerResponse) {
+    const asset = reg.asset;
+    if (asset.compressionMethod !== 8 || asset.optimizedFilePath || !asset.mimeType.startsWith('video/')) {
+      return this.ensurePlayableFile(reg);
+    }
+    // 请求体收完时响应可能仍在等待解压。以响应连接关闭为准，不能误撤正在播放的读者。
+    const reader = new AbortController();
+    const release = () => reader.abort();
+    res.once('close', release);
+    try { return await this.ensurePlayableFile(reg, reader.signal); }
+    finally { res.off('close', release); }
   }
 
   private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
@@ -306,8 +393,9 @@ export class LocalAssetServer {
 
     try {
       const original = reqUrl.searchParams.get('original') === '1';
-      const target = await this.ensurePlayableFile(original
-        ? { ...reg, asset: { ...reg.asset, optimizedFilePath: undefined } } : reg);
+      const target = await this.prepareResponse(original
+        ? { ...reg, asset: { ...reg.asset, optimizedFilePath: undefined } } : reg, res);
+      if (res.destroyed) return;
       const contentType = !original && reg.asset.optimizedFilePath ? 'video/mp4' : reg.asset.mimeType;
       const total = target.length;
       const rangeHeader = req.headers.range;
@@ -387,6 +475,7 @@ export class LocalAssetServer {
       req.on('close', () => stream.destroy());
       stream.pipe(res);
     } catch (error) {
+      if (res.destroyed) return;
       const code = (error as NodeJS.ErrnoException | undefined)?.code;
       res.writeHead(code === 'ENOENT' ? 404 : 500);
       res.end(error instanceof Error ? error.message : 'Media stream error');

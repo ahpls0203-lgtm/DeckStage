@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { motion, type TargetAndTransition, type Transition } from 'motion/react';
+import { StageMotion, type StageTarget, type StageTransition } from './StageMotion.js';
 import { X } from 'lucide-react';
 import type { CompiledPopupChrome } from '@deckstage/project';
 
@@ -12,9 +12,9 @@ export interface PopupChromeProps {
   zIndex: number;
   exiting?: boolean;
   blocked?: boolean;
-  initialMotion?: TargetAndTransition;
-  animateMotion?: TargetAndTransition;
-  transition?: Transition;
+  initialMotion?: StageTarget;
+  animateMotion?: StageTarget;
+  transition?: StageTransition;
   onClose?: () => void;
   /** Top-left independent popup window indicators (rounded squares, shown even for 1 window) */
   windowCount?: number;
@@ -122,10 +122,10 @@ export const PopupChrome: React.FC<PopupChromeProps> = ({
       )}
 
       {/* Unified GPU-Composited Motion Shell */}
-      <motion.div
+      <StageMotion
         className="ds-popup-motion-shell"
-        initial={initialMotion as React.ComponentProps<typeof motion.div>['initial']}
-        animate={animateMotion as React.ComponentProps<typeof motion.div>['animate']}
+        initial={initialMotion}
+        animate={animateMotion}
         transition={transition}
         onAnimationComplete={() => {
           if (!exiting) setSettled(true);
@@ -243,7 +243,7 @@ export const PopupChrome: React.FC<PopupChromeProps> = ({
                     {isActive && (
                       <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
                         <rect className="ds-popup-square-gap" x="1" y="1" width="12" height="12" rx="2.5"
-                          pathLength="100" stroke="currentColor" strokeWidth="2" strokeDasharray="93 7" />
+                          pathLength="100" stroke="currentColor" strokeWidth="2" strokeDasharray="43 7" />
                       </svg>
                     )}
                   </span>
@@ -319,7 +319,7 @@ export const PopupChrome: React.FC<PopupChromeProps> = ({
             })}
           </div>
         )}
-      </motion.div>
+      </StageMotion>
     </div>
   );
 };

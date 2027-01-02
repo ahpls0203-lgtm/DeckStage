@@ -24,8 +24,11 @@ async function trial(lane,mode) {
   const name=lane+'-'+mode,dir=directory(name);
   const {doc,info,project}=await deck(dir,lane,mode);
   const recovery=['restored','chain-restore','restore-trigger'].includes(mode);
+  // 仅画笔用例模拟扩展屏，由原放映流程创建独立操作窗。
+  if(name==='show-pen')fs.writeFileSync(path.join(dir,'venue-sample-dual'),'',{flag:'wx'});
   const record=await isolated(dir,false,async ui=>{
     let page=ui.page;
+    let pen;
     if(recovery){
       assert.equal(lane,'show');
       const engine=new core.PlaybackEngine(project);
@@ -52,6 +55,17 @@ async function trial(lane,mode) {
       await page.locator('[data-hotspot-id=h]').first().click();
     }else{
       const boot=await page.evaluate(()=>window.deckstage.getWindowBootstrap());
+      if(name==='show-pen'){
+        assert.ok(boot.output?.dual && boot.penTool==='none','画笔初始状态或双窗异常');
+        const operator=()=>ui.app.windows().find(w=>!w.isClosed() && w.url().endsWith('?role=presenter'));
+        const limit=Date.now()+5500;
+        while(!operator() && Date.now()<limit)await wait(page,35);
+        const desk=operator();
+        assert.ok(desk,'未出现放映控制窗');
+        desk.setDefaultTimeout(5500);
+        pen=desk.getByRole('button',{name:'画笔',exact:true});
+        await pen.waitFor();
+      }
       if(lane==='offline'){
         assert.ok(boot.isOfflineShowMode&&!fs.existsSync(path.join(dir,'playback.pptx')));
         for(const s of Object.values(boot.project.sources))assert.ok(fs.realpathSync(s.originalPath).startsWith(dir+'/show/'));
@@ -112,6 +126,11 @@ async function trial(lane,mode) {
       if(['delayed-trigger','independent'].includes(mode))await wait(page,420);
       await still('last');
     }else{
+      // 仍须先等两路解码就绪，延迟从媒体首次挂接起算，不能再累计一次准备时间。
+      const fromAttach=ms=>page.waitForFunction(delay=>{
+        const first=window.measure.events.find(e=>e.kind==='attach');
+        return first&&performance.now()-first.ms>=delay;
+      },ms);
       const pause=ms=>wait(page,ms);
       const hit=(target,label)=>click(page,target,mark,label);
       const hotspot=id=>page.locator('.ds-popup-anchor .ds-audience-hotspot[title="'+id+'"]');
@@ -175,14 +194,25 @@ async function trial(lane,mode) {
         await still('last',areas);
       }else if(mode==='pen'){
         assert.notEqual(lane,'preview');
-        const tool=type=>ui.page.evaluate(t=>window.deckstage.setPenTool(t),type);
+        assert.ok(pen,'画笔仅从放映控制窗操作');
         await pause(265);
-        await tool('pen');
+        // 保留旧入口作反例。主进程拒绝也会正常返回，必须读回实际工具。
+        assert.ok(await pen.isEnabled(),'画笔尚不可操作');
+        await ui.page.evaluate(()=>window.deckstage.setPenTool('pen'));
+        const current=await page.evaluate(async()=> (await window.deckstage.getWindowBootstrap()).penTool);
+        assert.equal(current,'none','编辑窗越权开启画笔');
+        const pressed=()=>pen.getAttribute('aria-pressed');
+        assert.equal(await pressed(),'false');
+        log('编辑窗画笔拦截',{name,current});
+        // 操作窗检查按下态，观众窗仍由原采样器记录实际触点，交给原断言核对。
+        await pen.click();
         await pause(130);
+        assert.equal(await pressed(),'true');
         await hit('12','draw');
         await pause(220);
-        await tool('none');
+        await pen.click();
         await pause(160);
+        assert.equal(await pressed(),'false');
         await hit('12','activate');
         await pause(3260);
         await still('last');
@@ -200,7 +230,8 @@ async function trial(lane,mode) {
         await pause(2360);
         await still('last');
       }else if(mode==='closed'||mode==='reopen'){
-        await pause(mode==='closed'?902:386);
+        if(mode==='closed')await fromAttach(902);
+        else await pause(386);
         await still('before');
         await hit(close(),'close');
         await pause(530);
@@ -214,7 +245,8 @@ async function trial(lane,mode) {
           await still('last');
         }
       }else if(['policy','held','ended'].includes(mode)){
-        await pause(mode==='ended'?3250:375);
+        if(mode==='held')await fromAttach(375);
+        else await pause(mode==='ended'?3250:375);
         await still('before');
         if(mode==='policy'){
           await hit('11','manual-pause');

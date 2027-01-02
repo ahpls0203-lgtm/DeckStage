@@ -176,7 +176,7 @@ async function run() {
   const launchMeta = resolveLaunchOptions(opts.exe);
 
   const report = {
-    version: '1.6.6',
+    version: opts.exe ? null : JSON.parse(fs.readFileSync(path.join(repoRoot, 'apps/desktop/package.json'), 'utf8')).version,
     startedAt: new Date().toISOString(),
     entryMode: launchMeta.mode,
     target: launchMeta.target,
@@ -198,6 +198,7 @@ async function run() {
     ticket = storage.begin(isolatedProfile);
     app = await electron.launch(launchMeta.launchOpts);
     storage.started(ticket,app.process());
+    if (opts.exe) report.version = await app.evaluate(({ app }) => app.getVersion());
     let win = await app.firstWindow();
     await win.waitForLoadState('domcontentloaded');
     await win.waitForFunction(() => Boolean(window.deckstage && document.body?.innerText.includes('空白工作台')), null, {
@@ -448,7 +449,8 @@ async function run() {
     baseProject.homeSceneId = 'Z';
     const normalizedProj = DeckProjectSchema.parse(baseProject);
 
-    await win.evaluate(async (p) => await window.deckstage.startPresentation(p, 'Z'), normalizedProj);
+    const started = await win.evaluate((p) => window.deckstage.startPresentation(p,'Z'), normalizedProj);
+    record('crash-test-start-confirmed', started.ok);
 
     let crashAudWin = null;
     for (let i = 0; i < 30; i++) {
@@ -461,18 +463,29 @@ async function run() {
     }
     record('crash-test-audience-window-opened', Boolean(crashAudWin));
 
-    // Wait until Shadow DOM <video> advances > 2.2s and live snapshot exists on disk
-    const liveSnapPath = path.join(isolatedProfile, 'deckstage-live-snapshot.json');
-    let preKillVideo = null;
+    // 每一场都有单独的恢复目录。必须亲自确认本场的磁盘文件，避免误认另一场或旧根记录。
+    let liveSnapPath, preKillVideo = null;
+    const readWritten = file => {
+      const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (saved.projectId !== normalizedProj.projectId || saved.playbackSnapshot?.currentMainSceneId !== 'Z') return;
+      return Object.values(saved.playbackSnapshot.mediaStates ?? {}).find(s => s.currentTime > .5 && !s.paused);
+    };
     for (let i = 0; i < 40; i++) {
       const vids = await crashAudWin.evaluate(() =>
         [...document.querySelectorAll('div')]
           .flatMap((o) => [...(o.shadowRoot?.querySelectorAll('video') ?? [])])
           .map((v) => ({ time: Number(v.currentTime.toFixed(3)), paused: v.paused, ready: v.readyState }))
       );
-      if (vids.some((v) => v.time > 2.2 && !v.paused) && fs.existsSync(liveSnapPath)) {
-        preKillVideo = vids;
-        break;
+      if (vids.some((v) => v.time > 2.2 && !v.paused)) {
+        const info = await win.evaluate(() => window.deckstage.checkRecovery());
+        const key = info.liveShow?.cursor?.key;
+        if (info.liveShow?.projectId === normalizedProj.projectId && /^[a-f0-9-]{36,64}$/.test(key)) {
+          liveSnapPath = path.join(isolatedProfile, 'recovery', key, 'deckstage-live-snapshot.json');
+          if (fs.existsSync(liveSnapPath) && readWritten(liveSnapPath)) {
+            preKillVideo = vids;
+            break;
+          }
+        }
       }
       await win.waitForTimeout(250);
     }
@@ -485,16 +498,17 @@ async function run() {
     if (ticket) storage.ended(ticket,proc.exitCode,proc.signalCode,sent === true);
     app = null;
 
-    // Relaunch with same isolatedProfile
+    const lastWritten = readWritten(liveSnapPath);
+    record('crash-test-interrupted-with-video', Boolean(sent && lastWritten));
+    // 从同一个隔离目录重启并恢复上次落盘的位置。
     ticket = storage.begin(isolatedProfile);
     app = await electron.launch(launchMeta.launchOpts);
     storage.started(ticket,app.process());
     win = await app.firstWindow();
     await win.waitForLoadState('domcontentloaded');
     await win.waitForFunction(() => Boolean(window.deckstage), null, { timeout: 15000 });
-    await win.waitForTimeout(450);
-
     const resumePausedBtn = win.locator('button:has-text("恢复现场（暂停待继续）")').first();
+    await resumePausedBtn.waitFor({state:'visible',timeout:10000});
     const hasLiveRecovery = await resumePausedBtn.isVisible().catch(() => false);
     record('crash-recovery-card-visible', hasLiveRecovery);
 
@@ -510,8 +524,16 @@ async function run() {
     }
     record('crash-recovery-audience-opened', Boolean(recAudWin));
 
-    await recAudWin.waitForSelector('[data-testid="recovery-pause-bar"]', { timeout: 10000 });
+    // 单屏只保留明确操作，双屏把恢复入口放在本机。直接核对舞台锁和逐路时码。
+    await recAudWin.waitForSelector('[data-stage-output="hold"]', {timeout:10000});
+    const control = app.windows().find(w => w.url().endsWith('?role=presenter')) ?? recAudWin;
+    const resume = control.getByRole('button', {name:'继续',exact:true}).first();
+    await resume.waitFor({state:'visible',timeout:10000});
+    for (const key of ['PageDown','Enter','Space']) await recAudWin.keyboard.press(key);
     await recAudWin.waitForTimeout(600);
+    const frozen = await recAudWin.evaluate(async () => (await window.deckstage.getWindowBootstrap()).state);
+    record('crash-recovery-still-held', frozen.awaitingRecoveryResume && frozen.live?.mode === 'hold' &&
+      !frozen.live.pending && !frozen.live.fault && frozen.currentMainSceneId === 'Z');
     const pausedState = await recAudWin.evaluate(() =>
       [...document.querySelectorAll('div')]
         .flatMap((o) => [...(o.shadowRoot?.querySelectorAll('video') ?? [])])
@@ -526,7 +548,9 @@ async function run() {
       { pausedState }
     );
 
-    await recAudWin.locator('button:has-text("继续")').first().click();
+    const errorMs = Math.abs(pausedState[0].time - lastWritten.currentTime) * 1000;
+    record('crash-recovery-accurate', errorMs <= 50, {errorMs});
+    await resume.click();
     await recAudWin.waitForTimeout(1100);
     const resumedState = await recAudWin.evaluate(() =>
       [...document.querySelectorAll('div')]

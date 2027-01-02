@@ -1,8 +1,8 @@
 # Code signing policy
 
-**当前状态**　DeckStage 1.7.0-rc.3 的 Windows 安装包与便携包均未签名。项目正在申请 SignPath Foundation 开源签名支持。校验值只能帮助核对文件内容，不能证明发布者身份。请以各版本的下载页和实际数字签名为准。
+**当前状态**　DeckStage 1.8.0-rc.1 的 Windows 安装包与便携包均未签名。项目目前未获得 SignPath Foundation 签名支持。校验值只能帮助核对文件内容，不能证明发布者身份。请以各版本的下载页和实际数字签名为准。
 
-**Status** — The Windows installer and portable application in 1.7.0-rc.3 are unsigned. DeckStage is seeking SignPath Foundation support. The following attribution applies only to future releases signed through the program after approval.
+**Status** — The Windows installer and portable application in 1.8.0-rc.1 are unsigned. DeckStage does not currently receive SignPath Foundation signing support. The following attribution applies only to future releases signed through the program after approval.
 
 > Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
 

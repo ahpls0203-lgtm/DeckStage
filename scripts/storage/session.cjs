@@ -34,6 +34,7 @@ function guard() {
   process.kill(state.supervisor,0);
   folder(process.env.DS_VERIFY_DIR);
   assert.ok(!fs.existsSync(path.join(root,'result.json')));
+  return state.entry;
 }
 function record(name, value) {
   const fd=fs.openSync(path.join(root,name),fs.constants.O_APPEND | fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW);
@@ -208,7 +209,17 @@ function sample(file,bytes,{pool=false,later=false}={}) {
 }
 function flush() {
   if (!copies.length) return;
-  execFileSync('python3',['-I','-B',native,'--samples'],{input:JSON.stringify(copies)});
+  // 连续帧可生成很大的克隆清单。用独立只读文件描述符传入，主进程不通过同步管道推送整批数据。
+  folder(root);
+  const batch=path.join(root,'samples-'+randomUUID()+'.tmp');
+  fs.writeFileSync(batch,JSON.stringify(copies),{flag:'wx',mode:0o600});
+  const fd=fs.openSync(batch,fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  try {
+    fs.unlinkSync(batch);
+    execFileSync('python3',['-I','-B',native,'--samples'],{
+      stdio:[fd,'pipe','pipe'],timeout:60000,killSignal:'SIGKILL',
+    });
+  } finally { fs.closeSync(fd); }
   copies.length=0;
   pending.clear();
 }
@@ -229,8 +240,43 @@ function raw(file,bytes) {
   return sample(file,data,{pool:true,later:true});
 }
 async function seal(dir) {
-  if (daily || process.platform!=='darwin') return;
+  if (process.platform!=='darwin') return;
   const profile=path.join(dir,'profile');
+  if (daily) {
+    // 改窗的每个冷进程都有全新空目录。时序断言及退出回执完整后，只回收已验的解压流。
+    assert.equal(guard(),'resize-fidelity/run.py');
+    folder(dir);
+    folder(profile);
+    const cache=path.join(profile,media);
+    folder(cache);
+    const receipt=path.join(dir,'cache.json');
+    const source=stat(receipt);
+    assert.ok(source.isFile() && source.nlink===1n);
+    const report=JSON.parse(fs.readFileSync(receipt));
+    assert.equal(report.cache,cache);
+    assert.ok(Number.isInteger(report.pid) && report.pid>1);
+    assert.throws(()=>process.kill(report.pid,0),{code:'ESRCH'});
+    const checked=[];
+    for (const {file,ino,size,hash} of report.files) {
+      const name=path.basename(file);
+      assert.equal(file,path.join(cache,name));
+      if (name.endsWith('.tmp')) continue;
+      assert.match(name,/^[a-f0-9]{64}-\d+\.[a-z0-9]+$/i);
+      assert.equal(name.split('.')[0],hash+'-'+size);
+      const s=stat(file);
+      assert.ok(s.isFile() && s.nlink===1n && Number(s.ino)===ino && Number(s.size)===size);
+      const digest=createHash('sha256');
+      for await (const block of fs.createReadStream(file)) digest.update(block);
+      assert.equal(digest.digest('hex'),hash);
+      checked.push([file,stamp(s)]);
+    }
+    for (const [file,id] of checked) {
+      folder(cache);
+      assert.deepEqual(stamp(stat(file)),id);
+      fs.unlinkSync(file);
+    }
+    return;
+  }
   const state=profiles.get(profile);
   assert.ok(state && !state.active);
   return request('seal',profile,{pid:state.pid,count:0});

@@ -251,6 +251,13 @@ test('D03.011 预览取消撤销暂存地址，文件原位等长替换、伪旧
     const result = await ui.page.evaluate(({unverified,id}) =>
       window.deckstage.prepareSourceUpdate(unverified,id),{ unverified,id });
     assert.match(result.error, /旧源稿/);
+    // 写回磁盘再打开也不能把新工程删掉的凭据当作历史格式补齐。
+    const stripped = path.join(dir, '缺少原流凭据.deckstage');
+    fs.writeFileSync(stripped, JSON.stringify(unverified), { flag: 'wx' });
+    await ui.select(stripped);
+    const reopened = await ui.page.evaluate(() => window.deckstage.openProjectDialog());
+    assert.deepEqual(reopened.missingSources.map(s => s.sourceId), [id]);
+    assert.ok(Object.values(reopened.project.sources[id].assets).every(a => !a.sha256));
   });
 });
 

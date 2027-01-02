@@ -42,6 +42,25 @@ for(const mode of ['automatic','ambiguous','duplicate','denied']){
     assert.deepEqual(core.DeckProjectSchema.parse(JSON.parse(JSON.stringify(model))).scenes,JSON.parse(JSON.stringify(model.scenes)));
   }
   await isolated(dir,false,async ui=>{
+    if(conflict && process.argv.includes('--require-group-stop')){
+      // 会场版须在开窗前拒绝歧义稿。保留旧合同的挂载后静默验证，分开执行、分别报告。
+      const events=()=>fs.readFileSync(path.join(dir,'windows-'+ui.pid+'.jsonl'),'utf8').trim()
+        .split('\n').map(line=>JSON.parse(line)).filter(row=>row.event==='creating').map(row=>row.id);
+      const before=events();
+      assert.equal(before.length,1);
+      await ui.select(doc);
+      const error=await ui.page.evaluate(async()=>{
+        const p=await window.deckstage.openProjectDialog();
+        if(p.error||!p.project)throw Error(p.error||'歧义工程未打开');
+        try { await window.deckstage.startPresentation(p.project,p.project.homeSceneId); }
+        catch(e){ return e.message; }
+        throw Error('错误放行了媒体绑定不明确的工程');
+      });
+      assert.match(error,/deckstage:start-presentation.*第 1 页.*不能唯一匹配/);
+      assert.deepEqual(events(),before,'拒绝前不得创建任何观众窗或临时输出窗');
+      log('歧义稿放映前拦截',{mode,diagnostics,error,windows:before});
+      return;
+    }
     const page=await present(ui,doc);
     const loaded=await page.evaluate(()=>window.deckstage.getWindowBootstrap());
     assert.deepEqual(first(loaded.project).mediaSlots,first(model).mediaSlots);
@@ -66,6 +85,14 @@ for(const mode of ['automatic','ambiguous','duplicate','denied']){
     if(conflict){
       assert.equal(calls.length,0);
       assert.ok(values.every(v=>v.paused&&v.muted&&v.current===0));
+    }else if(mode==='denied'&&process.argv.includes('--require-group-stop')){
+      // 会场合同与旧版互斥。固定使用同一稿、同一拒绝点和等待时间，同时核对保护的原因和输出。
+      assert.deepEqual(calls,[['11',true,.3],['12',false,1]]);
+      const live=(await page.evaluate(()=>window.deckstage.getWindowBootstrap())).state.live;
+      log('拒播整组保护',{live,values});
+      assert.ok(live.mode==='black'&&live.fault&&live.retryable&&!live.pending);
+      assert.ok(values.length===2&&values.every(v=>v.paused&&v.muted));
+      assert.equal(await page.locator('[data-stage-black]').count(),1);
     }else{
       assert.deepEqual(calls,[['11',true,.3],['12',false,1]]);
       assert.equal(values[1].muted,false);

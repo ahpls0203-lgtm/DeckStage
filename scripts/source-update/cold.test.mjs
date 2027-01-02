@@ -177,9 +177,11 @@ test('D03.009 / D07.004 历史 12 页另加作者克隆，更新、发布移位�
   const { project, clonedSceneId } = core.cloneSceneToMainFlow(damaged, damaged.mainOrder[0]);
   project.homeSceneId = clonedSceneId;
   fs.writeFileSync(file, JSON.stringify(project), { flag: 'wx' });
+  const originalProject = sha(fs.readFileSync(file));
   await withApp(dir, async ui => {
     await openEditor(ui, file);
     assert.deepEqual(await preview(ui, source), [6,0,0,0,0,0]);
+    assert.equal(sha(fs.readFileSync(file)), originalProject, '核实旧格式及预览更新不得覆盖原工程');
     await confirm(ui);
     const saved = await save(ui, file);
     assert.deepEqual(saved.mainOrder, project.mainOrder);

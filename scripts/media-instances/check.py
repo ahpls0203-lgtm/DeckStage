@@ -3,6 +3,7 @@ from array import array
 from collections import Counter
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import sys
 from zipfile import ZipFile
@@ -30,10 +31,12 @@ def validate_frames(clock, start, end, events, raw):
     require(len(clock) >= 2 and len(raw) == len(clock)*1024, '未收齐完整量子')
     require(clock[0][0] < start < end <= clock[-1][0]+128, '触发或结束缺少工作线程时钟')
     gaps = []
-    for a, b in zip(clock, clock[1:]):
-        require(a[1] <= b[1] and a[0] < b[0], '量子接收或处理顺序异常')
-        if a[0]+128 != b[0]:
-            require(b[0] < start, '触发后处理时钟不连续')
+    for j, (a, b) in enumerate(zip(clock, clock[1:]), 1):
+        ordered = a[1] <= b[1] and a[0] < b[0]
+        if not ordered or a[0]+128 != b[0]:
+            pair = f'clock[{j-1}]={a} clock[{j}]={b}'
+            require(ordered, f'量子接收或处理顺序异常 {pair}')
+            require(b[0] < start, f'触发后处理时钟不连续 {pair}')
             gaps.append([a[0]+128, b[0]])
     for i, k in enumerate(IDS):
         bound, = [e['frame'] for e in events if e.get('id') == k and e['kind'] == 'attach']
@@ -67,12 +70,42 @@ def problem(expected, got, controls):
     return '整段波形不符'
 
 
+def retain_clock(folder, payload, pcm_sha):
+    # 仅受管采集保留首例。离线重算和故意注入的反例不写盘。
+    if os.getenv('DS_STORAGE_DAILY') != '1':
+        return
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'fidelity'))
+    from clone import clone, held, inside, live_root
+    root = live_root()
+    require(folder.match('instances-*/meter-[123]/ds-p0-*/*') and folder.parents[3] == root, '采样场次越界')
+    target = root/'failure-sample'
+    if target.exists():
+        with held(target/'meter.json'), held(target/'received.f32'):
+            return
+    meter, pcm = inside(root, folder/'meter.json'), inside(root, folder/'received.f32')
+    with held(meter), held(pcm):
+        target.mkdir(mode=0o700)
+        clone(meter, target/meter.name, sha(payload))
+        clone(pcm, target/pcm.name, pcm_sha)
+
+
 def load_measurement(folder):
-    m = load(folder/'meter.json')
+    payload = (folder/'meter.json').read_bytes()
+    m = json.loads(payload)
     raw = (folder/'received.f32').read_bytes()
     require(sha(raw) == m['sha'] and m['rate'] == 48000, '音轨摘要或采样率变化')
     start, = [e['frame'] for e in m['events'] if e['kind'] == 'start']
-    m['preGaps'] = validate_frames(m['clock'], start, m['stop']['frame'], m['events'], raw)
+    try:
+        m['preGaps'] = validate_frames(m['clock'], start, m['stop']['frame'], m['events'], raw)
+    except ValueError as exc:
+        detail = f"{folder.name} {exc} 触发帧={start} 结束帧={m['stop']['frame']} PCM={m['sha']}"
+        try:
+            retain_clock(folder, payload, m['sha'])
+        except (OSError, ValueError, KeyError, AssertionError) as err:
+            detail += f' 留样失败 {err}'
+        raise ValueError(detail) from exc
+    if m['preGaps']:
+        retain_clock(folder, payload, m['sha'])
     return m, [span(raw, i) for i in range(2)]
 
 

@@ -230,6 +230,23 @@ def judge(r,ch,cal,wav=None):
                 if mode=='held':
                     after(i,dx)
                     test(still('released',i)=='poster','冻结期间延时被消耗')
+                    for name in ('before','held','released'):
+                        state=single(marks,name+'-request')['states'][i]
+                        test(state['ready']>=2 and state['paused'] and state['muted']==(name=='held'),
+                             f'{i}路{name}未就绪或停续状态异常')
+                    # 两层暂停只应形成一次静音区间。按实收时点扣除冻结段，逐路核对原稿延时。
+                    changes=select(ev,'volumechange',i)
+                    test([e['muted'] for e in changes]==[True,False],f'{i}路冻结边界异常')
+                    calls=select(ev,'call',i)
+                    if len(changes)==2 and calls:
+                        start,end=(e['ms'] for e in changes)
+                        call=calls[0]['ms']
+                        test(x['ms']<=start<y['ms'] and dx['ms']<=end<=single(marks,'released-request')['ms']<=call,
+                             f'{i}路冻结时序异常')
+                        before=start-select(ev,'attach',i)[0]['ms']
+                        # 解静音回调异步到达。即便按点击即解冻仍过早，才判提前，否则标为证据不足。
+                        reason='扣除冻结后延时不足' if before+call-dx['ms']<1100 else '冻结边界异步，延时证据不足'
+                        test(before+call-end>=1100,f'{i}路{reason}')
                 else:
                     test(ch[i] and ch[i][0][1]<x['sample'],'已结束又复活')
     elif mode=='multi':

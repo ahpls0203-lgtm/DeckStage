@@ -1,4 +1,5 @@
 import type {
+  AnimationRecoveryState,
   MediaPlaybackRecoveryState,
   PopupGroup,
   PopupItem,
@@ -50,11 +51,38 @@ export interface RuntimeGroupInstance {
   items: RuntimePopupItemState[];
 }
 
+export interface LiveStageState {
+  mode: 'live' | 'hold' | 'black';
+  epoch: number;
+  instanceId: string;
+  returnSceneId?: string;
+  pending?: 'capture' | 'sending' | 'returning' | 'resume' | 'navigate' | 'restoring';
+  closingForNavigation?: boolean;
+  fault?: string;
+  retryable?: boolean;
+}
+
+export interface StageIdentity {
+  epoch: number;
+  instanceId: string;
+}
+
+export interface StageSample {
+  mediaStates: Record<string, MediaPlaybackRecoveryState>;
+  animationStates: Record<string, AnimationRecoveryState>;
+  ink?: string;
+}
+
 export interface StagePlaybackState {
+  live?: LiveStageState;
+  restoredAnimationStates?: Record<string, AnimationRecoveryState>;
+  restoredInk?: string;
   version: number;
   currentMainSceneId: string | null;
   mainTransitionKey: number;
   mainTransitionDirection: 1 | -1;
+  /** 仅由当前反向待办派生，观众端把原层保留到首跳确认，不写入存档。 */
+  retainOutgoingSceneId?: string;
   activeGroups: RuntimeGroupInstance[];
   /** Runtime layer keys ('main' or `${runtimeInstanceId}:${itemId}`) whose videos should pause */
   pausedVideoLayers: string[];
@@ -74,7 +102,25 @@ export interface StagePlaybackState {
   recoveryMediaMode?: 'none' | 'exact' | 'fallback-start';
 }
 
-export type PlaybackCommand =
+// 观众回执必须绑定本次切换。旧调用可省略业务命令的标识，桌面宿主另验窗口和会话。
+export type StageReport = StageIdentity & (
+  | ({ type: 'stage-captured' } & StageSample)
+  | ({ type: 'stage-sample' } & StageSample)
+  | ({ type: 'stage-ready' } & Partial<StageSample>)
+  | { type: 'stage-failed'; reason: string }
+);
+
+export type PlaybackCommand = StageReport | (Partial<StageIdentity> & (
+  | { type: 'stage-hold' }
+  | { type: 'stage-resume' }
+  | { type: 'stage-black' }
+  | { type: 'stage-unblack' }
+  | { type: 'stage-send'; sceneId: string }
+  | { type: 'stage-return' }
+  | { type: 'stage-retry' }
+  | { type: 'stage-clear-fault' }
+  | { type: 'stage-cancel-queue' }
+  | { type: 'stage-protect'; reason: string; black?: boolean; rendererLost?: boolean }
   | { type: 'nav-next' }
   | { type: 'nav-prev' }
   | { type: 'nav-home' }
@@ -114,9 +160,11 @@ export type PlaybackCommand =
   | { type: 'set-laser'; point: { x: number; y: number } | null }
   | { type: 'restore-snapshot'; snapshot: RecoverySnapshot; pauseOnRestore?: boolean }
   | { type: 'resume-from-recovery' }
-  | { type: 'restart-current-main' };
+  | { type: 'restart-current-main' }
+));
 
 export interface PlaybackEngineCallbacks {
+  requireStageAck?: boolean;
   onStateChange?: (state: StagePlaybackState) => void;
 }
 

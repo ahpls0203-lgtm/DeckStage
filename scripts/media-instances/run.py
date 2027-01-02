@@ -59,8 +59,9 @@ def run(args):
         folder = base/name
         folder.mkdir()
         local = dict(env, DS_VERIFY_DIR=str(folder), TMPDIR=str(folder))
+        policy = ['--require-group-stop'] if script == 'legacy' and args.require_group_stop else []
         with (folder/'run.tap').open('xb') as log:
-            code = subprocess.run(['node', str(HERE/(script+'.mjs'))], cwd=ROOT, env=local,
+            code = subprocess.run(['node', str(HERE/(script+'.mjs')), *policy], cwd=ROOT, env=local,
                                   stdout=log, stderr=subprocess.STDOUT).returncode
         (folder/'run.exit').write_text(str(code)+'\n')
         print(name, code, flush=True)
@@ -119,6 +120,7 @@ def run(args):
 
 if __name__ == '__main__':
     cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument('--require-group-stop', action='store_true', help='按会场定稿要求拒播后整组保护，缺省仍核旧版独立播放')
     for name in ('out', 'dist', 'legacy'):
         cli.add_argument('--'+name, type=Path, required=True)
     args = cli.parse_args()

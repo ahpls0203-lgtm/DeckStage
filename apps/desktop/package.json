@@ -1,6 +1,6 @@
 {
   "name": "@deckstage/desktop",
-  "version": "1.7.0-rc.3",
+  "version": "1.8.0-rc.1",
   "private": true,
   "description": "DeckStage — Windows 11 & macOS Spatial Layered PPT Studio",
   "main": "dist/main/index.cjs",

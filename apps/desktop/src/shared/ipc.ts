@@ -1,3 +1,4 @@
+import type { OutputAction, OutputInfo } from './output.js';
 import type {
   DeckProject,
   SlideScene,
@@ -6,7 +7,7 @@ import type {
 } from '@deckstage/project';
 import type { PlaybackCommand, StagePlaybackState } from '@deckstage/playback';
 
-export type WindowRole = 'studio' | 'audience' | 'presenter' | 'show-offline' | 'offline-check';
+export type WindowRole = 'studio' | 'audience' | 'presenter' | 'show-offline' | 'offline-check' | 'rehearsal' | 'rehearsal-output';
 
 export interface ImportPptxIpcResult {
   canceled?: boolean;
@@ -112,7 +113,7 @@ export interface PresentationBootstrap {
   state: StagePlaybackState | null;
   penTool: 'none' | 'laser' | 'pen';
   isOfflineShowMode: boolean;
-  offlineError?: string;
+  output?: OutputInfo;
   mediaWarning?: string;
   startupCheckMs?: number;
   gpuHardwareCompositing: boolean;
@@ -156,6 +157,9 @@ export type RecoveryProjectPatch = Omit<DeckProject, 'sources' | 'scenes' | 'sou
 
 export interface DeckStageBridge {
   getWindowBootstrap: () => Promise<PresentationBootstrap>;
+  outputAction: (action: OutputAction) => Promise<void>;
+  onOutputChange: (cb: (output: OutputInfo) => void) => () => void;
+  onRequestEnd: (cb: () => void) => () => void;
   setThemePreference: (theme: 'light' | 'dark') => Promise<void>;
   getPathForFile: (file: File) => string;
   importPptxDialog: () => Promise<ImportPptxIpcResult>;

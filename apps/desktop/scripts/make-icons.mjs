@@ -8,18 +8,29 @@ const browser = await chromium.launch({channel:'chrome',headless:true,
   args:['--disable-background-networking','--host-resolver-rules=MAP * ~NOTFOUND','--mute-audio']});
 try {
   const page = await browser.newPage({offline:true});
-  const sizes=[16,24,32,48,64,128,256];
+  const sizes=[16,20,24,32,40,48,64,96,128,256];
   const pngs=await page.evaluate(async ({src,sizes})=>{
-    const img=new Image(1024,1024);
+    const img=new Image(2048,2048);
     img.src=src;
     await img.decode();
-    return sizes.map(n=>{
+    // 整张母图逐级缩小，保留玻璃亮边和透明外轮廓。
+    const draw=(source,n)=>{
       const canvas=document.createElement('canvas');
       canvas.width=canvas.height=n;
-      canvas.getContext('2d').drawImage(img,0,0,n,n);
-      return canvas.toDataURL().split(',')[1];
+      const ctx=canvas.getContext('2d',{willReadFrequently:true});
+      ctx.imageSmoothingEnabled=true;
+      ctx.imageSmoothingQuality='high';
+      ctx.drawImage(source,0,0,n,n);
+      return canvas;
+    };
+    const master=draw(img,2048);
+    return [...sizes,master.width].map(n=>{
+      let frame=master;
+      while (frame.width>=4*n) frame=draw(frame,frame.width/2);
+      if (frame.width!==n) frame=draw(frame,n);
+      return frame.toDataURL().split(',')[1];
     });
-  },{src:deckStageIcon,sizes:[...sizes,1024]});
+  },{src:deckStageIcon,sizes});
   await fs.mkdir(out,{recursive:true});
   await fs.writeFile(new URL('deckstage.png',out),Buffer.from(pngs.pop(),'base64'));
   const header=Buffer.alloc(6+16*sizes.length);
